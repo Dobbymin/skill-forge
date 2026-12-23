@@ -1,0 +1,2 @@
+# 세 가지 검사와 최신 커밋의 교차리뷰 두 건, 자체 리뷰 한 건을 확인한 후 병합합니다.
+github: { autoMerge: false, requiredChecks: [lint, typecheck, test], parallel: 1 }

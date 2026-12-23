@@ -1,0 +1,56 @@
+use regex::Regex;
+use std::sync::LazyLock;
+
+static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+    [
+        // An unterminated key block is masked to the end of the text.
+        (r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)", "[PRIVATE_KEY]"),
+        (r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|nvapi-[A-Za-z0-9_-]{20,})", "[TOKEN]"),
+        (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "[JWT]"),
+        (r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}", "Bearer [TOKEN]"),
+        (r"(://)[^/\s:@]+:[^/\s@]+@", "${1}[CREDENTIALS]@"),
+        (r#"(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?\s*[:=]\s*["']?)[^\s"',\[]{8,}"#, "${1}[SECRET]"),
+        (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[EMAIL]"),
+    ]
+    .into_iter()
+    .map(|(pattern, mask)| (Regex::new(pattern).expect("valid regex"), mask))
+    .collect()
+});
+
+pub fn redact(text: &str) -> String {
+    let mut out = match std::env::var("HOME") {
+        Ok(home) if home.len() > 1 => text.replace(&home, "~"),
+        _ => text.to_string(),
+    };
+    for (rule, mask) in RULES.iter() {
+        out = rule.replace_all(&out, *mask).into_owned();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    #[test]
+    fn masks_secrets_and_keeps_prose() {
+        let home = std::env::var("HOME").unwrap();
+        let api_key = format!("sk-{}", "a1".repeat(12));
+        for secret in [
+            api_key.as_str(),
+            "ghp_abcdefghij0123456789abcd",
+            "AKIAABCDEFGHIJKLMNOP",
+            "DB_PASSWORD=hunter2hunter2",
+            "\"apiKey\": \"abcdef123456\"",
+            "postgres://admin:s3cretpw@db:5432/x",
+            "someone@example.com",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc",
+        ] {
+            let out = redact(secret);
+            assert!(out.contains('['), "not masked: {secret} -> {out}");
+        }
+        assert_eq!(redact(&format!("{home}/x")), "~/x");
+        let prose = "토큰 갱신 로직은 refresh interceptor 에서 처리한다";
+        assert_eq!(redact(prose), prose);
+    }
+}
