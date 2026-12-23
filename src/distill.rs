@@ -4,11 +4,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Decision {
     Skip {
         reason: String,
+    },
+    Reinforce {
+        draft: String,
+    },
+    Patch {
+        target_skill: String,
+        diff_summary: String,
+        updated_content: String,
     },
     Create {
         name: String,
@@ -24,7 +32,8 @@ pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Res
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["skip", "create"]},
+            "action": {"type": "string", "enum": ["skip", "create", "reinforce", "patch"]},
+            "draft":{"type":"string"}, "target_skill":{"type":"string"}, "diff_summary":{"type":"string"}, "updated_content":{"type":"string"},
             "reason": {"type": "string"},
             "name": {"type": "string"},
             "description": {"type": "string"},
@@ -43,6 +52,10 @@ pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Res
             && !model.starts_with('-'),
         "invalid Claude model"
     );
+    let system_prompt = format!(
+        "{system_prompt}\n{}",
+        include_str!("../prompts/decisions.md")
+    );
     let args = [
         "-p",
         "--safe-mode",
@@ -59,7 +72,7 @@ pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Res
         "--json-schema",
         &schema,
         "--system-prompt",
-        system_prompt,
+        &system_prompt,
     ];
     let bytes = crate::runner::call(&args, input.as_bytes(), cwd)?;
     let envelope: Value =
@@ -80,34 +93,73 @@ fn parse(value: &Value) -> Result<Decision> {
     let decision =
         Decision::deserialize(value).map_err(|_| anyhow::anyhow!("invalid structured decision"))?;
     if let Decision::Skip { reason } = &decision {
+        ensure!(
+            crate::draft::text(reason, 2000, false),
+            "invalid skip explanation"
+        );
+    }
+    validate(&decision)?;
+    Ok(decision)
+}
+pub fn validate(decision: &Decision) -> Result<()> {
+    if let Decision::Skip { reason } = decision {
         ensure!(redact(reason) == *reason, "rejected: sensitive decision");
     }
-    if let Decision::Create {
-        name,
-        description,
-        content,
-    } = &decision
-    {
-        ensure!(
-            (1..=64).contains(&name.len())
-                && redact(name) == *name
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "rejected: invalid skill name"
-        );
-        ensure!(
-            redact(description) == *description && redact(content) == *content,
-            "rejected: sensitive decision"
-        );
+    match decision {
+        Decision::Create {
+            name,
+            description,
+            content,
+        } => ensure!(
+            crate::draft::name(name)
+                && crate::draft::text(description, 350, true)
+                && crate::draft::text(content, 30000, false),
+            "invalid or sensitive proposal"
+        ),
+        Decision::Reinforce { draft } => {
+            ensure!(crate::draft::name(draft), "invalid draft reference")
+        }
+        Decision::Patch {
+            target_skill,
+            diff_summary,
+            updated_content,
+        } => ensure!(
+            crate::draft::name(target_skill)
+                && crate::draft::text(diff_summary, 700, true)
+                && crate::draft::text(updated_content, 30000, false),
+            "invalid or sensitive patch"
+        ),
+        Decision::Skip { .. } => (),
     }
-    Ok(decision)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn four_action_shapes_reject_malformed_or_sensitive_fields() {
+        for good in [
+            json!({"action":"skip","reason":"one-time request"}),
+            json!({"action":"create","name":"fixture","description":"a trigger","content":"a step"}),
+            json!({"action":"reinforce","draft":"fixture"}),
+            json!({"action":"patch","target_skill":"fixture","diff_summary":"update a step","updated_content":"new step"}),
+        ] {
+            assert!(parse(&good).is_ok());
+        }
+        for bad in [
+            json!({"action":"skip","reason":"  "}),
+            json!({"action":"create","name":"fixture","description":"a\nb","content":"x"}),
+            json!({"action":"reinforce","draft":"../wrong"}),
+            json!({"action":"reinforce","draft":3}),
+            json!({"action":"patch","target_skill":"unsafe/path","diff_summary":"text","updated_content":"new"}),
+            json!({"action":"patch","target_skill":"fixture","diff_summary":"fixture@example.invalid","updated_content":"new"}),
+            json!({"action":"patch","target_skill":"fixture","diff_summary":"text"}),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+    }
     #[test]
     fn rejects_unsafe_output() {
         let create = |name: &str, content: &str| {

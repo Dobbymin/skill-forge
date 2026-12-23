@@ -1,4 +1,5 @@
 mod distill;
+mod draft;
 mod extract;
 mod known;
 mod project;
@@ -158,35 +159,38 @@ fn run(
         let Some(root) = project::worktree_root(Path::new(&session.cwd), owner) else {
             continue;
         };
-        let mut record = if persist {
-            let Some(id) = state::session_id(&log) else {
-                continue;
-            };
-            let Ok(offset) = reader.stream_position() else {
-                failed += 1;
-                continue;
-            };
-            let Ok(store) = state::Store::open(&owner.store) else {
-                failed += 1;
-                println!("ERROR: cannot safely lock or load project state");
-                continue;
-            };
-            if store.completed(id, offset) {
-                continue;
-            }
-            Some((store, id, offset))
+        let Ok(mut store) = (if persist {
+            state::Store::open(&owner.store)
         } else {
-            None
+            state::Store::access(&owner.store, false)
+        }) else {
+            failed += 1;
+            println!("ERROR: cannot safely open project state");
+            continue;
         };
+        let id = state::session_id(&log);
+        let Ok(offset) = reader.stream_position() else {
+            failed += 1;
+            continue;
+        };
+        if persist && id.is_some_and(|id| store.completed(id, offset)) {
+            continue;
+        }
         done += 1;
         let Ok(known) = known::collect(claude, &root, include_user, plugins) else {
             failed += 1;
             println!("ERROR: session {done}: cannot safely read existing skills or instructions");
             continue;
         };
+        let catalog = store.catalog();
+        if catalog.len() > 128 * 1024 {
+            failed += 1;
+            println!("ERROR: project catalog is too large");
+            continue;
+        }
         let input = format!(
-            "{}\n## Session transcript\n{}",
-            known.text, session.transcript
+            "{}{}\n## Session transcript\n{}",
+            known.text, catalog, session.transcript
         );
         // The log filename is caller-controlled and may itself contain a secret.
         println!("\n=== session {done} ({} chars)", input.chars().count());
@@ -195,7 +199,9 @@ fn run(
             continue;
         }
         let decision = match distill::distill(&prompt, &input, model, home) {
-            Ok(distill::Decision::Create { ref name, .. }) if known.contains(name) => {
+            Ok(distill::Decision::Create { ref name, .. })
+                if known.contains(name) || local_skill_path_occupied(&root, name) =>
+            {
                 distill::Decision::Skip {
                     reason: "같은 이름의 스킬이 이미 있습니다.".into(),
                 }
@@ -207,21 +213,57 @@ fn run(
                 continue;
             }
         };
-        if let Some((store, id, offset)) = &mut record {
+        if let distill::Decision::Reinforce { draft } = &decision
+            && !store.index.active.contains_key(draft)
+            && (known.contains(draft) || local_skill_path_occupied(&root, draft))
+        {
+            failed += 1;
+            println!("ERROR: draft now collides with an existing skill");
+            continue;
+        }
+        if store.verify_decision(&decision).is_err() {
+            failed += 1;
+            println!("ERROR: invalid managed target");
+            continue;
+        }
+        if persist {
+            let Some(id) = id else {
+                continue;
+            };
             let stored = match decision {
                 distill::Decision::Skip { .. } => distill::Decision::Skip {
                     reason: String::new(),
                 },
                 other => other,
             };
-            if store.record(id, *offset, stored).is_err() {
+            if store.record(id, offset, stored).is_err() {
                 failed += 1;
                 println!("ERROR: cannot save project state");
             } else {
                 println!("RECORDED");
+                if let Some(d) = store
+                    .index
+                    .drafts
+                    .values()
+                    .find(|d| d.evidence.contains(id) && d.evidence.len() >= 2)
+                {
+                    println!("READY_FOR_REVIEW: {}", d.evidence.len());
+                }
             }
         } else {
+            let mut preview = store.index.drafts.clone();
+            if draft::apply(&mut preview, &store.index.active, "preview", &decision).is_err() {
+                failed += 1;
+                println!("ERROR: conflicting proposal or missing draft");
+                continue;
+            }
             match decision {
+                distill::Decision::Reinforce { draft } => println!("REINFORCE: {draft}"),
+                distill::Decision::Patch {
+                    target_skill,
+                    diff_summary,
+                    ..
+                } => println!("PATCH: {target_skill}: {diff_summary}"),
                 distill::Decision::Skip { reason } => println!("SKIP: {reason}"),
                 distill::Decision::Create {
                     name,
@@ -234,4 +276,14 @@ fn run(
     println!("\n{done} session(s), {failed} error(s)");
     ensure!(failed == 0, "{failed} session(s) failed");
     Ok(())
+}
+
+fn local_skill_path_occupied(root: &Path, name: &str) -> bool {
+    [".claude",".agents"].iter().any(|scope|{
+        let mut path=root.to_path_buf();
+        for part in [*scope,"skills"]{path.push(part);match fs::symlink_metadata(&path){
+            Ok(m) if m.is_dir()=>(), Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return false,_=>return true,
+        }}
+        !matches!(fs::symlink_metadata(path.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+    })
 }
