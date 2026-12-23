@@ -1,7 +1,10 @@
 mod distill;
 mod extract;
+mod known;
 mod project;
 mod redact;
+#[cfg(unix)]
+mod runner;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -34,6 +37,12 @@ enum Cmd {
         /// Print what would be sent to the model, without calling it
         #[arg(long)]
         show_input: bool,
+        /// Include the user-level skills and CLAUDE.md in the model input
+        #[arg(long)]
+        include_user_context: bool,
+        /// Include metadata from this explicitly approved local plugin root
+        #[arg(long)]
+        plugin_root: Vec<PathBuf>,
         #[arg(long, default_value = "sonnet")]
         model: String,
     },
@@ -55,12 +64,21 @@ fn main() -> Result<()> {
             dry_run,
             show_input,
             model,
+            include_user_context,
+            plugin_root,
         } => {
             ensure!(
                 dry_run || show_input,
                 "saving drafts is Phase 2, use `run --dry-run`"
             );
-            run(&home, &claude, show_input, &model)
+            run(
+                &home,
+                &claude,
+                show_input,
+                &model,
+                include_user_context,
+                &plugin_root,
+            )
         }
     }
 }
@@ -102,44 +120,14 @@ fn recent_logs(claude: &Path, now: SystemTime) -> Result<Vec<PathBuf>> {
     Ok(logs.into_iter().map(|(_, p)| p).collect())
 }
 
-/// Names and descriptions of the skills the agent already has, plus its CLAUDE.md files.
-fn known(claude: &Path, root: &Path) -> String {
-    let mut out = String::from("## Existing skills\n");
-    for dir in [root.join(".claude/skills"), claude.join("skills")] {
-        for skill in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let Ok(text) = fs::read_to_string(skill.path().join("SKILL.md")) else {
-                continue;
-            };
-            let mut lines = text.lines().skip_while(|l| !l.starts_with("description:"));
-            let first = lines
-                .next()
-                .unwrap_or_default()
-                .trim_start_matches("description:")
-                .trim();
-            // YAML block scalars put the text on the following line.
-            let description = if matches!(first, "" | ">" | "|" | ">-" | "|-") {
-                lines.next().unwrap_or_default().trim()
-            } else {
-                first
-            };
-            out += &format!(
-                "- {}: {}\n",
-                extract::clip(&skill.file_name().to_string_lossy(), 64),
-                extract::clip(description, 100)
-            );
-        }
-    }
-    out += "\n## Existing instructions\n";
-    for file in [root.join("CLAUDE.md"), claude.join("CLAUDE.md")] {
-        if let Ok(text) = fs::read_to_string(file) {
-            out += &extract::clip(&text, 4_000);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> {
+fn run(
+    home: &Path,
+    claude: &Path,
+    show_input: bool,
+    model: &str,
+    include_user: bool,
+    plugins: &[PathBuf],
+) -> Result<()> {
     let projects = project::load(home);
     if projects.is_empty() {
         bail!("no registered repository, run `skill-forge init` inside one");
@@ -167,10 +155,11 @@ fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> 
             continue;
         };
         done += 1;
+        let known = known::collect(claude, &root, include_user, plugins)
+            .map_err(|_| anyhow::anyhow!("cannot safely read existing skills or instructions"))?;
         let input = format!(
             "{}\n## Session transcript\n{}",
-            known(claude, &root),
-            session.transcript
+            known.text, session.transcript
         );
         // The log filename is caller-controlled and may itself contain a secret.
         println!("\n=== session {done} ({} chars)", input.chars().count());
@@ -185,6 +174,10 @@ fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> 
                 description,
                 content,
             }) => {
+                if known.contains(&name) {
+                    println!("SKIP: 같은 이름의 스킬이 이미 있습니다.");
+                    continue;
+                }
                 println!("CREATE: {name}\n{description}\n---\n{content}")
             }
             Err(e) => {

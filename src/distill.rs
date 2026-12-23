@@ -1,10 +1,8 @@
 use crate::redact::redact;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 #[derive(Deserialize, Debug)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -20,6 +18,7 @@ pub enum Decision {
 }
 
 /// Runs one headless `claude` call with no tools, no customizations and no saved session.
+#[cfg(unix)]
 pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Result<Decision> {
     // The API wants an object at the top level, so the variants are not a oneOf here.
     let schema = json!({
@@ -35,34 +34,45 @@ pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Res
     })
     .to_string();
 
-    // shortcut: no timeout on the call, add one before the unattended launchd run.
-    let mut child = Command::new("claude")
-        .args([
-            "-p",
-            "--safe-mode",
-            "--no-session-persistence",
-            "--tools",
-            "",
-        ])
-        .args(["--model", model, "--output-format", "json"])
-        .args(["--json-schema", &schema, "--system-prompt", system_prompt])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("cannot start `claude`")?;
-    child
-        .stdin
-        .take()
-        .context("no stdin")?
-        .write_all(input.as_bytes())?;
-    let out = child.wait_with_output()?;
-    let envelope: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    if !out.status.success() {
-        bail!("claude failed ({})", out.status);
+    ensure!(
+        !model.is_empty()
+            && model.len() <= 120
+            && model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+            && !model.starts_with('-'),
+        "invalid Claude model"
+    );
+    let args = [
+        "-p",
+        "--safe-mode",
+        "--no-session-persistence",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--model",
+        model,
+        "--output-format",
+        "json",
+        "--json-schema",
+        &schema,
+        "--system-prompt",
+        system_prompt,
+    ];
+    let bytes = crate::runner::call(&args, input.as_bytes(), cwd)?;
+    let envelope: Value =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid CLI response"))?;
+    if envelope["is_error"] != false || envelope["subtype"] != "success" {
+        bail!("claude returned an unsuccessful result");
     }
     parse(&envelope["structured_output"])
+}
+
+#[cfg(not(unix))]
+pub fn distill(_: &str, _: &str, _: &str, _: &Path) -> Result<Decision> {
+    bail!("bounded Claude execution requires macOS or Linux")
 }
 
 /// Trust boundary: the name becomes a file path and the text is later loaded by agents.

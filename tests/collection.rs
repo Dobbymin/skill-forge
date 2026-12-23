@@ -303,3 +303,136 @@ fn preview_never_runs_a_model_and_cli_failures_do_not_echo_payloads() {
             .contains("syntheticcredential")
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn bounded_claude_uses_only_approved_metadata_and_never_writes_a_skill() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    let repo = f.repo("context");
+    f.cli(&repo, &["init"]);
+    f.log("a.jsonl", &[(repo.clone(), "SYNTHETIC_SESSION")], 30000);
+    for (d, desc) in [
+        (repo.join(".claude/skills/old-name"), "PROJECT_METADATA"),
+        (f.root.join("claude/skills/user"), "OPTIN_METADATA"),
+    ] {
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            format!(
+                "---\nname: new-name\ndescription: >-\n  {desc}\n  SECOND_LINE\n---\nPRIVATE_BODY"
+            ),
+        )
+        .unwrap();
+    }
+    let external = f.root.join("elsewhere");
+    fs::create_dir(&external).unwrap();
+    fs::write(
+        external.join("SKILL.md"),
+        "---\ndescription: OUTSIDE_SCOPE\n---",
+    )
+    .unwrap();
+    symlink(&external, repo.join(".claude/skills/link")).unwrap();
+    fs::write(f.root.join("claude/CLAUDE.md"), "USER_INSTRUCTIONS").unwrap();
+    let preview = f.show();
+    assert!(preview.contains("PROJECT_METADATA SECOND_LINE"));
+    for v in [
+        "OUTSIDE_SCOPE",
+        "PRIVATE_BODY",
+        "OPTIN_METADATA",
+        "USER_INSTRUCTIONS",
+    ] {
+        assert!(!preview.contains(v));
+    }
+    let opt = String::from_utf8(
+        f.cli(&repo, &["run", "--show-input", "--include-user-context"])
+            .stdout,
+    )
+    .unwrap();
+    assert!(opt.contains("OPTIN_METADATA") && opt.contains("USER_INSTRUCTIONS"));
+    let plugin = f.root.join("plugin");
+    let d = plugin.join("skills/greeting");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(
+        d.join("SKILL.md"),
+        "---\nname: greeting\ndescription: PLUGIN_METADATA\n---\nPLUGIN_BODY",
+    )
+    .unwrap();
+    fs::write(plugin.join("CLAUDE.md"), "PLUGIN_INSTRUCTIONS").unwrap();
+    let o = String::from_utf8(
+        f.cli(
+            &repo,
+            &[
+                "run",
+                "--show-input",
+                "--plugin-root",
+                plugin.to_str().unwrap(),
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(
+        o.contains("PLUGIN_METADATA")
+            && !o.contains("PLUGIN_INSTRUCTIONS")
+            && !o.contains("PLUGIN_BODY")
+    );
+    let bin = f.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let mock = bin.join("claude");
+    fs::write(&mock,r#"#!/bin/sh
+set -eu
+[ -z "${ANTHROPIC_API_KEY+x}" ]
+[ -z "${ANTHROPIC_BASE_URL+x}" ]
+[ -z "${CLAUDE_CONFIG_DIR+x}" ]
+[ "$1" = "-p" ] && [ "$2" = "--safe-mode" ] && [ "$3" = "--no-session-persistence" ] || exit 7
+[ "$4" = "--tools" ] && [ "$5" = "" ] && [ "$6" = "--strict-mcp-config" ] || exit 8
+[ "$7" = "--setting-sources" ] && [ "$8" = "" ] && [ "$9" = "--model" ] && [ "${10}" = "sonnet" ] || exit 9
+cat >/dev/null
+cat "$HOME/reply.json"
+"#).unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |v: serde_json::Value| {
+        fs::write(f.root.join("reply.json"), v.to_string()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_skill-forge"))
+            .args(["run", "--dry-run"])
+            .current_dir(&repo)
+            .env("HOME", &f.root)
+            .env("SKILL_FORGE_HOME", f.root.join("forge"))
+            .env("CLAUDE_CONFIG_DIR", f.root.join("claude"))
+            .env("ANTHROPIC_API_KEY", "SYNTHETIC")
+            .env("ANTHROPIC_BASE_URL", "https://example.invalid")
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(bin.clone())
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            )
+            .output()
+            .unwrap()
+    };
+    let reply = |n: &str| json!({"is_error":false,"subtype":"success","structured_output":{"action":"create","name":n,"description":"test","content":"test"}});
+    for name in ["old-name", "new-name"] {
+        let result = run(reply(name));
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout).unwrap().contains("SKIP:"));
+    }
+    let result = run(reply("fresh"));
+    assert!(result.status.success());
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("CREATE: fresh")
+    );
+    assert!(!repo.join(".claude/skills/fresh").exists());
+    for v in [
+        json!({"is_error":true,"subtype":"success","structured_output":{"action":"skip","reason":"BAD_MARKER"}}),
+        json!({"is_error":false,"subtype":"success","structured_output":{"action":"wrong"}}),
+    ] {
+        let o = run(v);
+        assert!(!o.status.success());
+        assert!(!String::from_utf8(o.stdout).unwrap().contains("BAD_MARKER"));
+    }
+}
