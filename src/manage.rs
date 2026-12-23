@@ -1,3 +1,4 @@
+pub mod auto;
 mod removal;
 use crate::{
     draft::{self, Draft},

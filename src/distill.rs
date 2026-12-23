@@ -46,9 +46,24 @@ pub fn distill(
             "content": {"type": "string"}
         },
         "required": ["action"]
-    })
-    .to_string();
+    });
+    let system_prompt = format!(
+        "{system_prompt}\n{}",
+        include_str!("../prompts/decisions.md")
+    );
+    Ok(parse(&ask(&system_prompt, &schema, input, model, cwd)?))
+}
 
+/// The isolated call itself: no tools, settings, customizations or saved session.
+#[cfg(unix)]
+pub fn ask(
+    system_prompt: &str,
+    schema: &Value,
+    input: &str,
+    model: &str,
+    cwd: &Path,
+) -> Result<Value> {
+    let schema = schema.to_string();
     ensure!(
         !model.is_empty()
             && model.len() <= 120
@@ -57,10 +72,6 @@ pub fn distill(
                 .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
             && !model.starts_with('-'),
         "invalid Claude model"
-    );
-    let system_prompt = format!(
-        "{system_prompt}\n{}",
-        include_str!("../prompts/decisions.md")
     );
     let args = [
         "-p",
@@ -78,17 +89,17 @@ pub fn distill(
         "--json-schema",
         &schema,
         "--system-prompt",
-        &system_prompt,
+        system_prompt,
     ];
     let bytes = crate::runner::call(&args, input.as_bytes(), cwd)?;
-    let envelope: Value =
+    let mut envelope: Value =
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid CLI response"))?;
     if envelope["is_error"] != false || envelope["subtype"] != "success" {
         bail!("claude returned an unsuccessful result");
     }
-    let answer = &envelope["structured_output"];
+    let answer = envelope["structured_output"].take();
     ensure!(!answer.is_null(), "claude returned no structured output");
-    Ok(parse(answer))
+    Ok(answer)
 }
 
 #[cfg(not(unix))]

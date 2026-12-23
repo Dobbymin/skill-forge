@@ -16,6 +16,10 @@ pub struct Index {
     pub active: Catalog,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub installed: BTreeMap<String, PathBuf>,
+    /// Refused or unused skills. Kept for reading back; their sessions cannot vote again.
+    /// A later item of the same name is filed as `name~2`, so no text is ever replaced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired: Catalog,
     #[serde(default)]
     version: u8,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -118,11 +122,19 @@ impl Index {
                     .drafts
                     .iter()
                     .chain(self.active.iter())
-                    .all(|(name, d)| draft::name(name) && d.validate()),
+                    .all(|(name, d)| draft::name(name) && d.validate())
+                && self.retired.iter().all(|(key, d)| {
+                    draft::name(key.split('~').next().unwrap_or_default()) && d.validate()
+                }),
             "invalid local catalog"
         );
         let mut seen = std::collections::BTreeSet::new();
-        for d in self.drafts.values().chain(self.active.values()) {
+        for d in self
+            .drafts
+            .values()
+            .chain(self.active.values())
+            .chain(self.retired.values())
+        {
             ensure!(
                 d.evidence
                     .iter()
@@ -281,6 +293,7 @@ impl Store {
             .drafts
             .values()
             .chain(self.index.active.values())
+            .chain(self.index.retired.values())
             .any(|d| d.evidence.contains(id))
     }
     pub fn verify_decision(&self, d: &crate::distill::Decision) -> Result<()> {
