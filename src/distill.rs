@@ -26,8 +26,14 @@ pub enum Decision {
 }
 
 /// Runs one headless `claude` call with no tools, no customizations and no saved session.
+/// The outer error is a failed call worth retrying, the inner one an answer we refuse.
 #[cfg(unix)]
-pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Result<Decision> {
+pub fn distill(
+    system_prompt: &str,
+    input: &str,
+    model: &str,
+    cwd: &Path,
+) -> Result<Result<Decision>> {
     // The API wants an object at the top level, so the variants are not a oneOf here.
     let schema = json!({
         "type": "object",
@@ -45,7 +51,7 @@ pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Res
         "{system_prompt}\n{}",
         include_str!("../prompts/decisions.md")
     );
-    parse(&ask(&system_prompt, &schema, input, model, cwd)?)
+    Ok(parse(&ask(&system_prompt, &schema, input, model, cwd)?))
 }
 
 /// The isolated call itself: no tools, settings, customizations or saved session.
@@ -91,11 +97,13 @@ pub fn ask(
     if envelope["is_error"] != false || envelope["subtype"] != "success" {
         bail!("claude returned an unsuccessful result");
     }
-    Ok(envelope["structured_output"].take())
+    let answer = envelope["structured_output"].take();
+    ensure!(!answer.is_null(), "claude returned no structured output");
+    Ok(answer)
 }
 
 #[cfg(not(unix))]
-pub fn distill(_: &str, _: &str, _: &str, _: &Path) -> Result<Decision> {
+pub fn distill(_: &str, _: &str, _: &str, _: &Path) -> Result<Result<Decision>> {
     bail!("bounded Claude execution requires macOS or Linux")
 }
 
