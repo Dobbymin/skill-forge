@@ -147,6 +147,10 @@ fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> 
     let prompt_file = home.join("prompts/distill.md");
     let prompt = fs::read_to_string(&prompt_file).context("cannot read distillation prompt")?;
 
+    ensure!(
+        redact::redact(&prompt) == prompt,
+        "distillation prompt contains sensitive data; edit the local prompt"
+    );
     let mut done = 0;
     let mut failed = 0;
     for log in recent_logs(claude, SystemTime::now())? {
@@ -174,7 +178,7 @@ fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> 
             println!("{input}");
             continue;
         }
-        match distill::distill(&redact::redact(&prompt), &input, model, home) {
+        match distill::distill(&prompt, &input, model, home) {
             Ok(distill::Decision::Skip { reason }) => println!("SKIP: {reason}"),
             Ok(distill::Decision::Create {
                 name,

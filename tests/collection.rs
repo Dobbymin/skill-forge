@@ -287,4 +287,19 @@ fn preview_never_runs_a_model_and_cli_failures_do_not_echo_payloads() {
             .unwrap()
             .contains("@example.invalid")
     );
+    fs::remove_file(f.root.join("cli-ran")).unwrap();
+    fs::write(
+        f.root.join("forge/prompts/distill.md"),
+        "Authorization: Basic
+ syntheticcredential",
+    )
+    .unwrap();
+    let rejected = run("--dry-run");
+    assert!(!rejected.status.success());
+    assert!(!f.root.join("cli-ran").exists());
+    assert!(
+        !String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("syntheticcredential")
+    );
 }
