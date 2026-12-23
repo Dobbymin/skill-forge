@@ -48,7 +48,13 @@ impl Fixture {
         p
     }
     fn git(&self, p: &Path, args: &[&str]) {
-        let result = Command::new("git")
+        let mut git = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                git.env_remove(key);
+            }
+        }
+        let result = git
             .args(args)
             .current_dir(p)
             .env("HOME", &self.root)
@@ -156,11 +162,7 @@ fn filters_before_the_limit_and_keeps_newest_top_level_sessions() {
             30000 + i * 10,
         );
     }
-    f.log(
-        "young.jsonl",
-        &[(repo.clone(), "WRONG_YOUNG")],
-        6 * 3600 - 7,
-    );
+    f.log("young.jsonl", &[(repo.clone(), "WRONG_YOUNG")], 5 * 3600);
     f.log(
         "old.jsonl",
         &[(repo.clone(), "WRONG_OLD")],
@@ -184,7 +186,33 @@ fn filters_before_the_limit_and_keeps_newest_top_level_sessions() {
     for i in 0..10 {
         assert!(out.contains(&format!("FIXTURE-{i:02}")));
     }
-    assert!(out.find("FIXTURE-00").unwrap() < out.find("FIXTURE-09").unwrap());
+    let positions: Vec<_> = (0..10)
+        .map(|i| out.find(&format!("FIXTURE-{i:02}")).unwrap())
+        .collect();
+    assert!(positions.windows(2).all(|p| p[0] < p[1]));
     assert!(!out.contains("FIXTURE-10") && !out.contains("FIXTURE-11") && !out.contains("WRONG"));
     assert!(out.contains("10 session(s), 0 error(s)"));
+}
+
+#[test]
+fn occupied_hash_slot_is_never_overwritten() {
+    let f = Fixture::new();
+    let first = f.repo("first");
+    let other = f.repo("other");
+    f.cli(&first, &["init"]);
+    let entries = f.root.join("forge/projects");
+    let slot = fs::read_dir(&entries)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let marker = slot.join("git-dir");
+    // Simulate an actual index collision without relying on finding equal hash inputs.
+    let old = other.join(".git");
+    fs::write(&marker, old.to_str().unwrap()).unwrap();
+    f.cli(&first, &["init"]);
+    f.cli(&first, &["init"]);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), old.to_str().unwrap());
+    assert_eq!(fs::read_dir(entries).unwrap().count(), 2);
 }
