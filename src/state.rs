@@ -14,6 +14,8 @@ pub struct Index {
     pub drafts: Catalog,
     #[serde(default)]
     pub active: Catalog,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub installed: BTreeMap<String, PathBuf>,
     #[serde(default)]
     version: u8,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -107,6 +109,10 @@ impl Index {
     fn validate(&self) -> Result<()> {
         ensure!(
             self.version <= 1
+                && self
+                    .installed
+                    .iter()
+                    .all(|(n, p)| self.active.contains_key(n) && p.is_absolute())
                 && self.sessions.keys().all(|id| valid_id(id))
                 && self
                     .drafts
@@ -164,6 +170,25 @@ impl Store {
         Self::access(dir, true)
     }
     pub fn access(dir: &Path, write: bool) -> Result<Self> {
+        Self::locked(dir, write, false)
+    }
+    #[cfg(unix)]
+    pub fn management(dir: &Path) -> Result<Self> {
+        Self::locked(dir, false, true)
+    }
+    #[cfg(unix)]
+    pub fn publish_managed(&mut self, next: Index) -> Result<()> {
+        next.validate()?;
+        atomic(&self.dir.join("state.json"), &serde_json::to_vec(&next)?)?;
+        self.index = next;
+        Ok(())
+    }
+    #[cfg(unix)]
+    pub fn reload_managed(&mut self) -> Result<()> {
+        self.index = read(&self.dir.join("state.json"))?.unwrap_or_default();
+        self.index.validate()
+    }
+    fn locked(dir: &Path, write: bool, management: bool) -> Result<Self> {
         let dir = fs::canonicalize(dir).context("cannot locate local registry")?;
         ensure!(
             crate::project::common_dir(&dir).is_none(),
@@ -177,6 +202,11 @@ impl Store {
         }
         let lock = File::open(&dir)?;
         lock.lock()?;
+        ensure!(
+            management
+                || matches!(fs::symlink_metadata(dir.join("promotion.json")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            "finish the pending management operation in its worktree"
+        );
         let index: Index = read(&dir.join("state.json"))?.unwrap_or_default();
         index.validate()?;
         let mut store = Self {
@@ -334,7 +364,7 @@ impl Store {
         // The journal is redo-only; either the old or the exact proposed bytes are acceptable
         // during recovery. It never contains a user-controlled path to open or replace.
         ensure!(
-            p.before.active == p.after.active,
+            p.before.active == p.after.active && p.before.installed == p.after.installed,
             "draft transaction cannot modify active skills"
         );
         for (n, d) in &p.after.drafts {

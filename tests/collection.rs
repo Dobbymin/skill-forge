@@ -707,4 +707,72 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         assert!(!command(&f, &repo, &[]).output().unwrap().status.success());
         assert_eq!(fs::read_to_string(&p).unwrap(), new);
     }
+    #[test]
+    fn only_approved_version_is_installed_in_its_own_worktree() {
+        use std::{io::Write, process::Stdio};
+        let (f, repo, dir) = setup();
+        let other = f.repo("unregistered");
+        let n = "offline-fixture";
+        let reply = |v| {
+            fs::write(
+                f.root.join("decision"),
+                json!({"is_error":false,"subtype":"success","structured_output":v}).to_string(),
+            )
+            .unwrap()
+        };
+        let promote = |root: &Path, answer: &[u8]| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_skill-forge"))
+                .current_dir(root)
+                .args(["promote", n])
+                .env("HOME", &f.root)
+                .env("SKILL_FORGE_HOME", f.root.join("forge"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(answer);
+            child.wait_with_output().unwrap()
+        };
+        reply(
+            json!({"action":"create","name":n,"description":"inspect synthetic work","content":"Check the synthetic input before changing the setup."}),
+        );
+        assert!(command(&f, &repo, &[]).output().unwrap().status.success());
+        assert!(
+            !promote(&repo, b"approve offline-fixture\n")
+                .status
+                .success()
+        );
+        let id2 = "00000000-0000-4000-8000-000000000002";
+        f.log(
+            &format!("{id2}.jsonl"),
+            &[(repo.clone(), "different synthetic correction")],
+            30000,
+        );
+        reply(json!({"action":"reinforce","draft":n}));
+        assert!(command(&f, &repo, &[]).output().unwrap().status.success());
+        assert!(
+            !promote(&other, b"approve offline-fixture\n")
+                .status
+                .success()
+        );
+        let no = promote(&repo, b"no\n");
+        assert!(!no.status.success());
+        let out = String::from_utf8(no.stdout).unwrap();
+        assert!(out.contains(id2) && out.contains("Check the synthetic input"));
+        assert!(!dir.join("skills").exists() && !repo.join(".claude").exists());
+        assert!(
+            promote(&repo, b"approve offline-fixture\n")
+                .status
+                .success()
+        );
+        for scope in [".claude", ".agents"] {
+            let rel = Path::new(scope).join("skills").join(n);
+            assert_eq!(
+                fs::read_link(repo.join(&rel)).unwrap(),
+                dir.join("skills").join(n)
+            );
+            assert!(!other.join(rel).exists());
+        }
+    }
 }

@@ -2,6 +2,8 @@ mod distill;
 mod draft;
 mod extract;
 mod known;
+#[cfg(unix)]
+mod manage;
 mod project;
 mod redact;
 #[cfg(unix)]
@@ -31,6 +33,9 @@ struct Cli {
 enum Cmd {
     /// Register the current git repository for collection
     Init,
+    /// Review and approve a project-specific skill
+    #[cfg(unix)]
+    Promote { name: String },
     /// Distill recent quiet sessions of registered repositories
     Run {
         /// Print decisions without updating local state
@@ -62,6 +67,8 @@ fn main() -> Result<()> {
 
     match Cli::parse().command {
         Cmd::Init => init(&home),
+        #[cfg(unix)]
+        Cmd::Promote { name } => manage::promote(&home, &name),
         Cmd::Run {
             dry_run,
             show_input,
