@@ -588,6 +588,117 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xxxxxx");
     }
     #[test]
+    fn rejected_answers_are_checkpointed_and_never_resent() {
+        let (f, repo, dir) = setup();
+        let reply = |v: serde_json::Value| {
+            fs::write(
+                f.root.join("decision"),
+                json!({"is_error":false,"subtype":"success","structured_output":v}).to_string(),
+            )
+            .unwrap()
+        };
+        let calls = || fs::read_to_string(f.root.join("calls")).unwrap().len();
+        let run = || command(&f, &repo, &[]).output().unwrap();
+        reply(json!({"action":"create","name":"taken","description":"first","content":"first"}));
+        assert!(run().status.success());
+        let draft = dir.join("_drafts/taken/SKILL.md");
+        let original = fs::read_to_string(&draft).unwrap();
+        for (i, bad) in [
+            json!({"action":"create","name":"taken","description":"REJECTED","content":"REJECTED"}),
+            json!({"action":"create","name":"leaky","description":"REJECTED","content":"x@example.invalid"}),
+            json!({"action":"reinforce","draft":"missing"}),
+            json!({"action":"patch","target_skill":"taken","diff_summary":"REJECTED","updated_content":"REJECTED"}),
+            json!({"action":"REJECTED"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("00000000-0000-4000-8000-{:012}", i + 2);
+            f.log(
+                &format!("{id}.jsonl"),
+                &[(repo.clone(), "another synthetic correction")],
+                30000,
+            );
+            reply(bad);
+            let saved = fs::read(dir.join("state.json")).unwrap();
+            let preview = command(&f, &repo, &["--dry-run"]).output().unwrap();
+            assert!(!preview.status.success());
+            assert_eq!(fs::read(dir.join("state.json")).unwrap(), saved);
+            let before = calls();
+            let rejected = run();
+            assert!(!rejected.status.success(), "rejection {i} must be reported");
+            assert!(!String::from_utf8_lossy(&rejected.stdout).contains("x@example.invalid"));
+            assert!(run().status.success(), "rejection {i} must not repeat");
+            assert_eq!(calls(), before + 1, "rejection {i} was sent again");
+            let state = fs::read_to_string(dir.join("state.json")).unwrap();
+            assert!(state.contains(&id) && !state.contains("REJECTED"));
+        }
+        assert_eq!(fs::read_to_string(&draft).unwrap(), original);
+
+        // Sharing one skills folder through a link is not a collision by itself.
+        let id = "00000000-0000-4000-8000-000000000097";
+        f.log(
+            &format!("{id}.jsonl"),
+            &[(repo.clone(), "another synthetic correction")],
+            30000,
+        );
+        fs::create_dir_all(repo.join(".agents/skills")).unwrap();
+        fs::create_dir(repo.join(".claude")).unwrap();
+        std::os::unix::fs::symlink("../.agents/skills", repo.join(".claude/skills")).unwrap();
+        reply(json!({"action":"reinforce","draft":"taken"}));
+        assert!(run().status.success(), "linked folder lost evidence");
+        let original = fs::read_to_string(&draft).unwrap();
+        assert!(original.contains(id));
+
+        // A skill the user added under the draft's name is a settled conflict, not a retry.
+        let id = "00000000-0000-4000-8000-000000000098";
+        f.log(
+            &format!("{id}.jsonl"),
+            &[(repo.clone(), "another synthetic correction")],
+            30000,
+        );
+        fs::create_dir(repo.join(".agents/skills/taken")).unwrap();
+        reply(json!({"action":"reinforce","draft":"taken"}));
+        let before = calls();
+        assert!(!run().status.success());
+        assert!(run().status.success(), "colliding draft was sent again");
+        assert_eq!(calls(), before + 1);
+        assert_eq!(fs::read_to_string(&draft).unwrap(), original);
+        reply(json!({"action":"REJECTED"}));
+
+        // A grown session that already counts as evidence must still report a refusal.
+        f.log(
+            &format!("{ID}.jsonl"),
+            &[
+                (repo.clone(), "fixture input, never persisted"),
+                (repo.clone(), "next turn"),
+            ],
+            30000,
+        );
+        let before = calls();
+        assert!(!run().status.success(), "counted session hid a refusal");
+        assert!(run().status.success());
+        assert_eq!(calls(), before + 1);
+
+        // An envelope without an answer is a CLI fault, so that session stays unrecorded.
+        let id = "00000000-0000-4000-8000-000000000099";
+        f.log(
+            &format!("{id}.jsonl"),
+            &[(repo.clone(), "another synthetic correction")],
+            30000,
+        );
+        fs::write(
+            f.root.join("decision"),
+            r#"{"is_error":false,"subtype":"success"}"#,
+        )
+        .unwrap();
+        let before = calls();
+        assert!(!run().status.success() && !run().status.success());
+        assert_eq!(calls(), before + 2);
+        let state = fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(!state.contains(id));
+    }
+    #[test]
     fn overlapping_saves_call_model_once() {
         let (f, repo, dir) = setup();
         let marker = f.root.join("hold");
@@ -774,6 +885,32 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             );
             assert!(!other.join(rel).exists());
         }
+
+        // An unreadable managed file is retried; one the user edited settles the patch.
+        let managed = dir.join("skills").join(n).join("SKILL.md");
+        let calls = || fs::read_to_string(f.root.join("calls")).unwrap().len();
+        let run = || command(&f, &repo, &[]).output().unwrap().status.success();
+        let id3 = "00000000-0000-4000-8000-000000000003";
+        f.log(
+            &format!("{id3}.jsonl"),
+            &[(repo.clone(), "third synthetic correction")],
+            30000,
+        );
+        reply(
+            json!({"action":"patch","target_skill":n,"diff_summary":"update","updated_content":"REJECTED"}),
+        );
+        let state = || fs::read_to_string(dir.join("state.json")).unwrap();
+        let before = calls();
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!run());
+        assert!(!state().contains(id3));
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&managed, b"edited in a legacy encoding \xff").unwrap();
+        assert!(!run());
+        assert!(run(), "patch for an edited skill was sent again");
+        assert_eq!(calls(), before + 2);
+        assert!(state().contains(id3) && !state().contains("REJECTED"));
+        assert!(fs::read(managed).unwrap().ends_with(b"\xff"));
     }
     #[test]
     fn v1_synthetic_lifecycle() {

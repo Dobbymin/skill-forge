@@ -236,41 +236,71 @@ fn run(
             println!("{input}");
             continue;
         }
-        let decision = match distill::distill(&prompt, &input, model, home) {
-            Ok(distill::Decision::Create { ref name, .. })
-                if known.contains(name) || local_skill_path_occupied(&root, name) =>
-            {
-                distill::Decision::Skip {
-                    reason: "같은 이름의 스킬이 이미 있습니다.".into(),
-                }
-            }
-            Ok(value) => value,
+        let answer = match distill::distill(&prompt, &input, model, home) {
+            Ok(answer) => answer,
             Err(err) => {
                 failed += 1;
                 println!("ERROR: {err:#}");
                 continue;
             }
         };
-        let decision = if id.is_some_and(|s| store.already_counted(s)) {
-            distill::Decision::Skip {
-                reason: "이미 근거로 센 세션입니다.".into(),
+        let counted = id.is_some_and(|s| store.already_counted(s));
+        let checked = answer.and_then(|decision| {
+            if counted {
+                return Ok(distill::Decision::Skip {
+                    reason: "이미 근거로 센 세션입니다.".into(),
+                });
             }
-        } else {
-            decision
+            match &decision {
+                distill::Decision::Create { name, .. }
+                    if known.contains(name) || local_skill_path_occupied(&root, name)? =>
+                {
+                    return Ok(distill::Decision::Skip {
+                        reason: "같은 이름의 스킬이 이미 있습니다.".into(),
+                    });
+                }
+                distill::Decision::Reinforce { draft }
+                    if !store.index.active.contains_key(draft)
+                        && (known.contains(draft) || local_skill_path_occupied(&root, draft)?) =>
+                {
+                    bail!("draft now collides with an existing skill")
+                }
+                _ => (),
+            }
+            draft::apply(
+                &mut store.index.drafts.clone(),
+                &store.index.active,
+                id.unwrap_or("preview"),
+                &decision,
+            )?;
+            store.verify_decision(&decision)?;
+            Ok(decision)
+        });
+        let decision = match checked {
+            Ok(decision) => decision,
+            // Failing to read local files says nothing about the answer, so try again later.
+            // InvalidData is different: the file was read, and the user's edit is not UTF-8.
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() != std::io::ErrorKind::InvalidData) =>
+            {
+                failed += 1;
+                println!("ERROR: cannot check local skills: {err:#}");
+                continue;
+            }
+            Err(err) => {
+                failed += 1;
+                println!("ERROR: rejected answer: {err:#}");
+                if !persist {
+                    continue;
+                }
+                // Checkpoint the refusal as a skip, or every run would send this session again.
+                distill::Decision::Skip {
+                    reason: String::new(),
+                }
+            }
         };
-        if let distill::Decision::Reinforce { draft } = &decision
-            && !store.index.active.contains_key(draft)
-            && (known.contains(draft) || local_skill_path_occupied(&root, draft))
-        {
-            failed += 1;
-            println!("ERROR: draft now collides with an existing skill");
-            continue;
-        }
-        if store.verify_decision(&decision).is_err() {
-            failed += 1;
-            println!("ERROR: invalid managed target");
-            continue;
-        }
         #[cfg(unix)]
         cancel::check()?;
         if persist {
@@ -298,19 +328,6 @@ fn run(
                 }
             }
         } else {
-            let mut preview = store.index.drafts.clone();
-            if draft::apply(
-                &mut preview,
-                &store.index.active,
-                id.unwrap_or("preview"),
-                &decision,
-            )
-            .is_err()
-            {
-                failed += 1;
-                println!("ERROR: conflicting proposal or missing draft");
-                continue;
-            }
             match decision {
                 distill::Decision::Reinforce { draft } => println!("REINFORCE: {draft}"),
                 distill::Decision::Patch {
@@ -332,26 +349,14 @@ fn run(
     Ok(())
 }
 
-fn local_skill_path_occupied(root: &Path, name: &str) -> bool {
+fn local_skill_path_occupied(root: &Path, name: &str) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     for scope in [".claude", ".agents"] {
-        let mut path = root.to_path_buf();
-        let mut missing = false;
-        for part in [scope, "skills"] {
-            path.push(part);
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => (),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    missing = true;
-                    break;
-                }
-                _ => return true,
-            }
-        }
-        if !missing
-            && !matches!(fs::symlink_metadata(path.join(name)),Err(err) if err.kind()==std::io::ErrorKind::NotFound)
-        {
-            return true;
+        match fs::symlink_metadata(root.join(scope).join("skills").join(name)) {
+            Ok(_) => return Ok(true),
+            Err(err) if matches!(err.kind(), NotFound | NotADirectory) => (),
+            Err(err) => return Err(err),
         }
     }
-    false
+    Ok(false)
 }
