@@ -7,9 +7,11 @@ static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         (r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)", "[PRIVATE_KEY]"),
         (r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|nvapi-[A-Za-z0-9_-]{20,})", "[TOKEN]"),
         (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "[JWT]"),
-        (r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}", "Bearer [TOKEN]"),
+        (r"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]+", "Bearer [TOKEN]"),
         (r"(://)[^/\s:@]+:[^/\s@]+@", "${1}[CREDENTIALS]@"),
-        (r#"(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*["']?\s*[:=]\s*["']?)[^\s"',\[]{8,}"#, "${1}[SECRET]"),
+        (r#"(?is)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[a-z0-9_]*["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*(?:"|\z)|'[^']*(?:'|\z)|[^\s"',;\[\]{}]+)"#, "${1}[SECRET]"),
+        (r"(?:/Users/|/home/)[^/\s]+", "~"),
+        (r"(?i)[a-z]:\\users\\[^\\\s]+", "~"),
         (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[EMAIL]"),
     ]
     .into_iter()

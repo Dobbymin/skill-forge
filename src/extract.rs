@@ -8,10 +8,61 @@ const USER_CHARS: usize = 2_000;
 const ASSISTANT_CHARS: usize = 800;
 const ERROR_CHARS: usize = 200;
 
-static INJECTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<system-reminder>.*?</system-reminder>|<pasted_content[^>]*>.*?</pasted_content[^>]*>")
-        .expect("valid regex")
+static TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(/?)(system-reminder|pasted_content[a-z0-9_-]*)(?:\s[^>]*)?>")
+        .expect("valid tag pattern")
 });
+static KEY_BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----(BEGIN|END) [A-Z0-9 -]*PRIVATE KEY-----").expect("valid key boundary")
+});
+
+// Drop whole pasted/reminder blocks, including nested or unterminated blocks.
+fn without_injected(text: &str) -> String {
+    let mut stack = Vec::new();
+    let mut last = 0;
+    let mut out = String::new();
+    for cap in TAG.captures_iter(text) {
+        let m = cap.get(0).expect("whole match");
+        if stack.is_empty() {
+            out.push_str(&text[last..m.start()]);
+        }
+        if &cap[1] == "/" {
+            if stack.last() == Some(&cap[2].to_ascii_lowercase()) {
+                stack.pop();
+            }
+        } else {
+            if stack.is_empty() {
+                out.push_str("[omitted]");
+            }
+            stack.push(cap[2].to_ascii_lowercase());
+        }
+        last = m.end();
+    }
+    if stack.is_empty() {
+        out.push_str(&text[last..]);
+    }
+    out
+}
+
+fn safe_field(text: &str, limit: usize, in_key: &mut bool) -> String {
+    let mut last = 0;
+    let mut out = String::new();
+    for cap in KEY_BOUNDARY.captures_iter(text) {
+        let m = cap.get(0).expect("whole match");
+        if !*in_key {
+            out.push_str(&text[last..m.start()]);
+        }
+        *in_key = &cap[1] == "BEGIN";
+        if *in_key {
+            out.push_str("[PRIVATE_KEY]");
+        }
+        last = m.end();
+    }
+    if !*in_key {
+        out.push_str(&text[last..]);
+    }
+    clip(&without_injected(&out), limit)
+}
 
 pub struct Session {
     pub cwd: String,
@@ -23,6 +74,7 @@ pub fn extract(jsonl: &str) -> Option<Session> {
     let mut cwd = None;
     let mut lines = Vec::new();
     let mut has_human = false;
+    let mut in_key = false;
 
     for record in jsonl
         .lines()
@@ -42,14 +94,15 @@ pub fn extract(jsonl: &str) -> Option<Session> {
                     Some(s) => s.to_string(),
                     None => blocks
                         .iter()
+                        .filter(|b| b["type"] == "text")
                         .filter_map(|b| b["text"].as_str())
                         .collect::<Vec<_>>()
                         .join("\n"),
                 };
-                let text = INJECTED.replace_all(&text, "[omitted]");
-                if !text.trim().is_empty() {
+                let text = safe_field(&text, USER_CHARS, &mut in_key);
+                if !text.trim().is_empty() && !text.replace("[omitted]", "").trim().is_empty() {
                     has_human = true;
-                    lines.push(format!("USER: {}", clip(&text, USER_CHARS)));
+                    lines.push(format!("USER: {text}"));
                 }
             }
             // Of tool results only the failures are kept, never the successful output.
@@ -60,12 +113,18 @@ pub fn extract(jsonl: &str) -> Option<Session> {
                 {
                     let text = match b["content"].as_str() {
                         Some(s) => s.to_string(),
-                        None => b["content"][0]["text"]
+                        None => b["content"]
+                            .as_array()
+                            .and_then(|bs| bs.iter().find(|v| v["type"] == "text"))
+                            .unwrap_or(&Value::Null)["text"]
                             .as_str()
                             .unwrap_or_default()
                             .to_string(),
                     };
-                    lines.push(format!("TOOL_ERROR: {}", clip(&text, ERROR_CHARS)));
+                    lines.push(format!(
+                        "TOOL_ERROR: {}",
+                        safe_field(&text, ERROR_CHARS, &mut in_key)
+                    ));
                 }
             }
             Some("assistant") => {
@@ -73,11 +132,16 @@ pub fn extract(jsonl: &str) -> Option<Session> {
                     match b["type"].as_str() {
                         Some("text") => lines.push(format!(
                             "ASSISTANT: {}",
-                            clip(b["text"].as_str().unwrap_or_default(), ASSISTANT_CHARS)
+                            safe_field(
+                                b["text"].as_str().unwrap_or_default(),
+                                ASSISTANT_CHARS,
+                                &mut in_key
+                            )
                         )),
-                        Some("tool_use") => {
-                            lines.push(format!("TOOL: {}", b["name"].as_str().unwrap_or("?")))
-                        }
+                        Some("tool_use") => lines.push(format!(
+                            "TOOL: {}",
+                            safe_field(b["name"].as_str().unwrap_or("?"), 64, &mut in_key)
+                        )),
                         _ => {}
                     }
                 }
@@ -102,11 +166,17 @@ pub fn extract(jsonl: &str) -> Option<Session> {
 
 /// Redacts before clipping, so a cut can never leave half a secret that no rule matches.
 pub fn clip(text: &str, max: usize) -> String {
-    let text = redact(text);
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text,
+    if max == 0 {
+        return String::new();
     }
+    let text = redact(text);
+    if text.chars().count() <= max {
+        return text;
+    }
+    text.chars()
+        .take(max - 1)
+        .chain(std::iter::once('…'))
+        .collect()
 }
 
 #[cfg(test)]

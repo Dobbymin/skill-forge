@@ -216,3 +216,75 @@ fn occupied_hash_slot_is_never_overwritten() {
     assert_eq!(fs::read_to_string(&marker).unwrap(), old.to_str().unwrap());
     assert_eq!(fs::read_dir(entries).unwrap().count(), 2);
 }
+
+#[test]
+#[cfg(unix)]
+fn preview_never_runs_a_model_and_cli_failures_do_not_echo_payloads() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let repo = f.repo("privacy");
+    f.cli(&repo, &["init"]);
+    f.log(
+        "filename-secret@example.invalid.jsonl",
+        &[(
+            repo.clone(),
+            "메일: sample@example.invalid, password='fake secret words'",
+        )],
+        30000,
+    );
+    let skill = repo.join(".claude/skills/label@example.invalid");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: demo@example.invalid\n---\nPRIVATE_SKILL_BODY",
+    )
+    .unwrap();
+    fs::write(repo.join("CLAUDE.md"), "TOKEN=abc123").unwrap();
+    let bin = f.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let mock = bin.join("claude");
+    fs::write(&mock,"#!/bin/sh\ncat >/dev/null\nprintf 'fake-stderr@example.invalid' >&2\nprintf x > \"$HOME/cli-ran\"\nexit 7\n").unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |flag: &str| {
+        Command::new(env!("CARGO_BIN_EXE_skill-forge"))
+            .current_dir(&repo)
+            .args(["run", flag])
+            .env("HOME", &f.root)
+            .env("CLAUDE_CONFIG_DIR", f.root.join("claude"))
+            .env("SKILL_FORGE_HOME", f.root.join("forge"))
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(bin.clone())
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            )
+            .output()
+            .unwrap()
+    };
+    let preview = run("--show-input");
+    assert!(preview.status.success());
+    assert!(!f.root.join("cli-ran").exists());
+    let out = String::from_utf8(preview.stdout).unwrap();
+    assert!(out.contains("[SECRET]") && out.contains("[EMAIL]"));
+    assert!(
+        !out.contains("@example.invalid")
+            && !out.contains("fake secret")
+            && !out.contains("abc123")
+            && !out.contains("PRIVATE_SKILL_BODY")
+    );
+    let failed = run("--dry-run");
+    assert!(!failed.status.success());
+    assert!(f.root.join("cli-ran").exists());
+    assert!(
+        !String::from_utf8(failed.stdout)
+            .unwrap()
+            .contains("@example.invalid")
+    );
+    assert!(
+        !String::from_utf8(failed.stderr)
+            .unwrap()
+            .contains("@example.invalid")
+    );
+}
