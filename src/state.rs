@@ -17,6 +17,7 @@ pub struct Index {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub installed: BTreeMap<String, PathBuf>,
     /// Refused or unused skills. Kept for reading back; their sessions cannot vote again.
+    /// A later item of the same name is filed as `name~2`, so no text is ever replaced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired: Catalog,
     #[serde(default)]
@@ -121,8 +122,10 @@ impl Index {
                     .drafts
                     .iter()
                     .chain(self.active.iter())
-                    .chain(self.retired.iter())
-                    .all(|(name, d)| draft::name(name) && d.validate()),
+                    .all(|(name, d)| draft::name(name) && d.validate())
+                && self.retired.iter().all(|(key, d)| {
+                    draft::name(key.split('~').next().unwrap_or_default()) && d.validate()
+                }),
             "invalid local catalog"
         );
         let mut seen = std::collections::BTreeSet::new();

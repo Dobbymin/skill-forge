@@ -10,6 +10,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// A longer instruction file cannot be judged in full, so nothing is installed.
+const INSTRUCTIONS: u64 = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(14 * 24 * 3600);
 
 // The manual review escapes these for the reader. Nobody reads here, so refuse them.
@@ -33,14 +35,48 @@ fn target(home: &Path, dir: &Path) -> Result<(Project, PathBuf)> {
 
 /// Finish an interrupted install or removal, which would otherwise block every later run.
 pub fn resume(home: &Path, dir: &Path) -> Result<()> {
-    let (p, root) = target(home, dir)?;
-    if is_missing(&p.store.join(JOURNAL)) && is_missing(&p.store.join(REMOVE)) {
-        return Ok(());
+    let (p, _) = target(home, dir)?;
+    for (journal, finish) in [
+        (REMOVE, undo as fn(&Project, &Path, &Store) -> Result<bool>),
+        (JOURNAL, recover),
+    ] {
+        if let Some(raw) = bytes(&p.store.join(journal))? {
+            // A manual command may have been working in another worktree of this repository.
+            let record: Value = serde_json::from_slice(&raw)?;
+            let root = PathBuf::from(record["root"].as_str().context("invalid journal")?);
+            validate_project(&p, &root)?;
+            finish(&p, &root, &Store::management(&p.store)?)?;
+        }
     }
-    let s = Store::management(&p.store)?;
-    undo(&p, &root, &s)?;
-    recover(&p, &root, &s)?;
+    // Opening for writing also finishes an interrupted draft save.
+    Store::open(&p.store)?;
     Ok(())
+}
+
+/// A deleted worktree took its links along. Link its skills in the main checkout instead.
+fn rehome(p: &Project, main: &Path, s: &mut Store, n: &str) -> Result<()> {
+    check_untracked(main, n)?;
+    let target = s.dir.join("skills").join(n);
+    for scope in SCOPES {
+        let ignored = project::git_at(main)
+            .args(["check-ignore", "--no-index", "-q", "--"])
+            .arg(format!("{scope}/skills/{n}"))
+            .output()?;
+        ensure!(ignored.status.success(), "Git would expose a private link");
+        match link_target(main, scope, n)? {
+            Some(found) => ensure!(found == target, "existing link; preserved"),
+            None => {
+                let d =
+                    local_dir(main, &[scope, "skills"], true)?.context("missing link directory")?;
+                std::os::unix::fs::symlink(&target, d.join(n))?;
+                flush_dir(&d)?;
+            }
+        }
+    }
+    validate_project(p, main)?;
+    let mut next = s.index.clone();
+    next.installed.insert(n.to_owned(), main.to_owned());
+    s.publish_managed(next)
 }
 
 pub fn apply(home: &Path, claude: &Path, dir: &Path, model: &str) -> Result<()> {
@@ -58,6 +94,18 @@ pub fn apply(home: &Path, claude: &Path, dir: &Path, model: &str) -> Result<()> 
             println!("ERROR: {n}: {err:#}");
         }
     };
+
+    let orphans: Vec<String> = s
+        .index
+        .installed
+        .iter()
+        .filter(|(_, root)| is_missing(root))
+        .map(|(n, _)| n.clone())
+        .collect();
+    for n in orphans {
+        let result = rehome(&p, &main, &mut s, &n);
+        report(&n, result.map(|()| format!("MOVED: {n}")));
+    }
 
     // Retire first: it frees places under the limit.
     match idle(claude, &s) {
@@ -94,7 +142,7 @@ pub fn apply(home: &Path, claude: &Path, dir: &Path, model: &str) -> Result<()> 
         let root = s.index.installed.get(&n).unwrap_or(&main).clone();
         let result = (|| {
             let c = snapshot(&p, &root, &s, &n)?;
-            if let Some(reason) = refusal(home, claude, &root, &c, model)? {
+            if let Some(reason) = refusal(home, claude, &root, &s, &c, model)? {
                 retire(&p, &root, &mut s, &n, Kind::Draft)?;
                 return Ok(format!("REFUSED: {n}: {reason}"));
             }
@@ -117,6 +165,7 @@ fn refusal(
     home: &Path,
     claude: &Path,
     root: &Path,
+    s: &Store,
     c: &Promotion,
     model: &str,
 ) -> Result<Option<String>> {
@@ -129,9 +178,19 @@ fn refusal(
         return Ok(Some("보이지 않는 문자가 있습니다.".into()));
     }
     let known = known::collect(claude, root, false, &[])?;
+    // `known` skips our own links, so add the skills this project already installed.
+    let installed: Vec<Value> = s
+        .index
+        .active
+        .iter()
+        .filter(|(n, _)| **n != c.name)
+        .map(|(n, d)| json!({"name": n, "description": d.description, "content": d.content}))
+        .collect();
     let input = format!(
-        "{}\n## Candidate\n{}",
+        "{}\n## Full project instructions\n{}\n## Installed skills\n{}\n## Candidate\n{}",
         known.text,
+        instructions(root)?,
+        json!(installed),
         json!({
             "name": c.name,
             "description": d.description,
@@ -163,6 +222,30 @@ fn refusal(
         }
         _ => bail!("no verdict"),
     }
+}
+
+/// The whole of CLAUDE.md and AGENTS.md. Collection sends only a part, and skips links.
+fn instructions(root: &Path) -> Result<String> {
+    let mut seen = BTreeSet::new();
+    let mut text = String::new();
+    for name in ["CLAUDE.md", "AGENTS.md"] {
+        let path = match fs::canonicalize(root.join(name)) {
+            Ok(path) => path,
+            Err(e) if absent(&e) && is_missing(&root.join(name)) => continue,
+            Err(e) => return Err(e).context("cannot read project instructions"),
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let meta = fs::metadata(&path)?;
+        ensure!(
+            path.starts_with(root) && meta.is_file() && meta.len() <= INSTRUCTIONS,
+            "project instructions are outside the repository or too large to review"
+        );
+        text.push_str(&crate::redact::redact(&fs::read_to_string(&path)?));
+        text.push('\n');
+    }
+    Ok(text)
 }
 
 /// Active skills installed or changed over 14 days ago that no recent log shows in use.

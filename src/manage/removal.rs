@@ -191,11 +191,13 @@ pub(super) fn withdraw(
     let result = (|| -> Result<()> {
         let mut next = s.index.clone();
         if keep {
-            let mut item = c.item.clone();
-            if let Some(older) = next.retired.remove(n) {
-                item.evidence.extend(older.evidence);
+            let mut key = n.clone();
+            let mut i = 1;
+            while next.retired.contains_key(&key) {
+                i += 1;
+                key = format!("{n}~{i}");
             }
-            next.retired.insert(n.clone(), item);
+            next.retired.insert(key, c.item.clone());
         }
         match c.kind {
             Kind::Draft => {

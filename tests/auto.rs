@@ -2,6 +2,7 @@
 //! `run --auto` with synthetic state and a fake CLI. No model is called.
 use serde_json::{Value, json};
 use std::fs::{self, FileTimes};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -56,6 +57,73 @@ impl Fixture {
             .output()
             .unwrap()
     }
+    /// `git worktree add` needs a commit first.
+    fn worktree(&self) -> PathBuf {
+        let path = self.tmp.join("linked");
+        for args in [
+            &[
+                "-c",
+                "user.name=F",
+                "-c",
+                "user.email=f@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ][..],
+            &["worktree", "add", "-q", "--detach", path.to_str().unwrap()][..],
+        ] {
+            let git = Command::new("git")
+                .args(args)
+                .current_dir(&self.repo)
+                .status();
+            assert!(git.unwrap().success());
+        }
+        path
+    }
+    /// Installed by hand from a linked worktree.
+    fn promoted_in(&self, dir: &PathBuf) {
+        self.ready("check-first", "fixture steps");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_skill-forge"))
+            .args(["promote", "check-first"])
+            .current_dir(dir)
+            .env("HOME", &self.tmp)
+            .env("SKILL_FORGE_HOME", self.tmp.join("forge"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"approve check-first\n").unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+    /// Adds a change to the active skill, backed by two more sessions.
+    fn patch(&self, content: &str) {
+        let mut state = self.state();
+        let ids = [3, 4].map(|i| format!("00000000-0000-4000-8000-{i:012}"));
+        for id in &ids {
+            state["sessions"][id] =
+                json!({"offset":1,"decision":{"action":"reinforce","draft":"check-first"}});
+        }
+        let base = fs::read_to_string(self.store.join("skills/check-first/SKILL.md")).unwrap();
+        state["drafts"]["check-first"] = json!({"description":"fixture","content":content,
+            "evidence":ids,"patch":{"base":base,"summary":"fixture change"}});
+        fs::write(self.store.join("state.json"), state.to_string()).unwrap();
+        self.view("check-first", content, &ids);
+    }
+    fn view(&self, name: &str, content: &str, ids: &[String]) {
+        let dir = self.store.join("_drafts").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!(
+            "---\nname: \"{name}\"\ndescription: \"fixture\"\nevidence: {}\n---\n{content}\n",
+            json!(ids)
+        );
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
     fn auto(&self) -> (bool, String) {
         let out = self.cli(&["run", "--auto", "--project", self.repo.to_str().unwrap()]);
         (out.status.success(), String::from_utf8(out.stdout).unwrap())
@@ -85,13 +153,7 @@ impl Fixture {
         let draft = json!({"description":"fixture","content":content,"evidence":ids,"patch":null});
         let state = json!({"version":1,"sessions":{&ids[0]:row,&ids[1]:row},"drafts":{name:draft}});
         fs::write(self.store.join("state.json"), state.to_string()).unwrap();
-        let dir = self.store.join("_drafts").join(name);
-        fs::create_dir_all(&dir).unwrap();
-        let text = format!(
-            "---\nname: \"{name}\"\ndescription: \"fixture\"\nevidence: {}\n---\n{content}\n",
-            json!(ids)
-        );
-        fs::write(dir.join("SKILL.md"), text).unwrap();
+        self.view(name, content, &ids);
     }
     fn state(&self) -> Value {
         serde_json::from_slice(&fs::read(self.store.join("state.json")).unwrap()).unwrap()
@@ -245,4 +307,105 @@ fn auto_needs_one_project_and_a_real_run() {
                 .success()
         );
     }
+}
+
+#[test]
+fn journal_and_skill_of_another_worktree_are_handled() {
+    let f = Fixture::new("worktree");
+    let wt = f.worktree();
+    f.promoted_in(&wt);
+    let active = f.state()["active"]["check-first"].clone();
+    let link = wt.join(".claude/skills/check-first");
+    let journal = json!({"name":"check-first","root":wt,"kind":"active","item":active,
+        "exclude":fs::read(f.repo.join(".git/info/exclude")).unwrap()});
+    fs::write(f.store.join("removal.json"), journal.to_string()).unwrap();
+    fs::remove_file(&link).unwrap();
+    let (ok, out) = f.auto();
+    assert!(ok && link.is_symlink() && !f.linked("check-first"), "{out}");
+
+    fs::remove_dir_all(&wt).unwrap();
+    let (ok, out) = f.auto();
+    assert!(ok && out.contains("MOVED: check-first"), "{out}");
+    assert!(f.linked("check-first"));
+    f.age(f.store.join("skills/check-first/SKILL.md"), 15);
+    let (ok, out) = f.auto();
+    assert!(
+        ok && out.contains("RETIRED") && !f.linked("check-first"),
+        "{out}"
+    );
+}
+
+#[test]
+fn interrupted_install_is_undone_and_then_completed() {
+    let f = Fixture::new("resume-install");
+    f.ready("check-first", "fixture steps");
+    f.reviewer(Some("approve"));
+    let journal = json!({"name":"check-first","root":f.repo,
+        "proposal":f.state()["drafts"]["check-first"],"old":null,
+        "exclude":fs::read(f.repo.join(".git/info/exclude")).unwrap()});
+    fs::write(f.store.join("promotion.json"), journal.to_string()).unwrap();
+    let (ok, out) = f.auto();
+    assert!(
+        ok && out.contains("INSTALLED") && f.linked("check-first"),
+        "{out}"
+    );
+}
+
+#[test]
+fn approved_change_replaces_the_active_text() {
+    let f = Fixture::installed("patch", 0);
+    f.patch("better steps");
+    assert!(f.auto().0 && f.linked("check-first"));
+    assert_eq!(
+        f.state()["active"]["check-first"]["content"],
+        "better steps"
+    );
+}
+
+#[test]
+fn retired_texts_of_one_name_are_all_kept() {
+    let f = Fixture::installed("keep-all", 0);
+    f.patch("refused steps");
+    f.reviewer(Some("reject"));
+    assert!(f.auto().1.contains("REFUSED"));
+    f.age(f.store.join("skills/check-first/SKILL.md"), 15);
+    assert!(f.auto().1.contains("RETIRED"));
+    let retired = &f.state()["retired"];
+    assert_eq!(retired["check-first"]["content"], "refused steps");
+    assert_eq!(retired["check-first~2"]["content"], "fixture steps");
+}
+
+#[test]
+fn reviewer_sees_linked_long_instructions_and_installed_skills() {
+    let f = Fixture::installed("context", 0);
+    fs::write(
+        f.repo.join("AGENTS.md"),
+        format!("{}LAST_RULE", "x".repeat(9000)),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", f.repo.join("CLAUDE.md")).unwrap();
+    let mut state = f.state();
+    let ids = [3, 4].map(|i| format!("00000000-0000-4000-8000-{i:012}"));
+    for id in &ids {
+        state["sessions"][id] =
+            json!({"offset":1,"decision":{"action":"reinforce","draft":"second"}});
+    }
+    state["drafts"]["second"] =
+        json!({"description":"fixture","content":"second steps","evidence":ids,"patch":null});
+    fs::write(f.store.join("state.json"), state.to_string()).unwrap();
+    f.view("second", "second steps", &ids);
+    fs::remove_file(f.tmp.join("calls")).unwrap();
+    assert!(f.auto().0 && f.linked("second"));
+    let input = fs::read_to_string(f.tmp.join("calls")).unwrap();
+    assert_eq!(input.matches("LAST_RULE").count(), 1);
+    assert!(input.contains("fixture steps") && input.contains("second steps"));
+
+    fs::remove_file(f.repo.join("CLAUDE.md")).unwrap();
+    fs::write(f.repo.join("CLAUDE.md"), "x".repeat(70_000)).unwrap();
+    f.patch("better steps");
+    assert!(!f.auto().0);
+    assert_eq!(
+        f.state()["active"]["check-first"]["content"],
+        "fixture steps"
+    );
 }
