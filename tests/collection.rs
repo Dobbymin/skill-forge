@@ -776,15 +776,38 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         }
     }
     #[test]
-    fn list_and_remove_show_scope_and_require_confirmation() {
+    fn v1_synthetic_lifecycle() {
         use std::{io::Write, process::Stdio};
         let (f, repo, dir) = setup();
         let n = "fixture-review";
+        // The fake model itself rejects out-of-scope text, not just the preview assertion.
+        let mock = f.root.join("bin/claude");
+        fs::write(
+            mock,
+            r#"#!/bin/sh
+set -eu
+input=$(/bin/cat)
+case "$input" in *UNREGISTERED_CANARY*) exit 71;; esac
+printf x >> "$HOME/calls"
+/bin/cat "$HOME/decision"
+"#,
+        )
+        .unwrap();
         let make = |args: &[&str], input: &str| {
             let mut child = Command::new(env!("CARGO_BIN_EXE_skill-forge"))
                 .current_dir(&repo)
                 .args(args)
                 .env("HOME", &f.root)
+                .env("CLAUDE_CONFIG_DIR", f.root.join("claude"))
+                .env(
+                    "PATH",
+                    std::env::join_paths([
+                        f.root.join("bin"),
+                        PathBuf::from("/usr/bin"),
+                        PathBuf::from("/bin"),
+                    ])
+                    .unwrap(),
+                )
                 .env("SKILL_FORGE_HOME", f.root.join("forge"))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -804,6 +827,26 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         reply(
             json!({"action":"create","name":n,"description":"review fixture","content":"Apply the synthetic review."}),
         );
+        let outsider = f.repo("never-registered");
+        f.log(
+            "00000000-0000-4000-8000-000000000003.jsonl",
+            &[(outsider.clone(), "UNREGISTERED_CANARY")],
+            30000,
+        );
+        let preview = command(&f, &repo, &["--show-input"]).output().unwrap();
+        assert!(preview.status.success());
+        let preview = String::from_utf8(preview.stdout).unwrap();
+        assert!(preview.contains("fixture input") && !preview.contains("UNREGISTERED_CANARY"));
+        assert!(!f.root.join("calls").exists());
+        let dry = command(&f, &repo, &["--dry-run"]).output().unwrap();
+        assert!(
+            dry.status.success()
+                && String::from_utf8(dry.stdout)
+                    .unwrap()
+                    .contains("CREATE: fixture-review")
+        );
+        assert!(!dir.join("state.json").exists() && !dir.join("_drafts").exists());
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "x");
         assert!(command(&f, &repo, &[]).output().unwrap().status.success());
         let listed = |args: &[&str]| {
             let o = make(args, "");
@@ -823,12 +866,37 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         reply(json!({"action":"reinforce","draft":n}));
         assert!(command(&f, &repo, &[]).output().unwrap().status.success());
         assert!(listed(&["list"]).contains("승격 가능 (신규) fixture-review / 근거 2개"));
+        assert!(!make(&["promote", n], "no\n").status.success());
+        for r in [&repo, &alt, &outsider] {
+            for scope in [".agents", ".claude"] {
+                assert_eq!(
+                    fs::symlink_metadata(r.join(scope).join("skills").join(n))
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
+        }
         assert!(
             make(&["promote", n], "approve fixture-review\n")
                 .status
                 .success()
         );
         assert!(listed(&["list"]).contains("활성 fixture-review / 근거 2개"));
+        for scope in [".claude", ".agents"] {
+            assert_eq!(
+                fs::read_link(repo.join(scope).join("skills").join(n)).unwrap(),
+                dir.join("skills").join(n)
+            );
+            for not_selected in [&outsider, &alt] {
+                assert_eq!(
+                    fs::symlink_metadata(not_selected.join(scope).join("skills").join(n))
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
+        }
         let refused = make(&["remove", n], "no\n");
         assert!(!refused.status.success());
         assert!(
@@ -848,7 +916,20 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             assert!(!alt.join(scope).exists());
         }
         assert!(command(&f, &repo, &[]).output().unwrap().status.success());
-        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xx");
+        // One preview with a model, two persistent decisions, no repeat on the final batch.
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xxx");
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
+        let offsets = state["sessions"].as_object().unwrap();
+        assert!(offsets.len() == 2 && offsets.contains_key(ID) && offsets.contains_key(id2));
+        for scope in [".agents", ".claude"] {
+            assert!(
+                fs::symlink_metadata(repo.join(scope).join("skills").join(n))
+                    .unwrap_err()
+                    .kind()
+                    == std::io::ErrorKind::NotFound
+            );
+        }
     }
     #[test]
     fn scoped_batch_cancels_without_checkpoint_and_skips_other_registered_repos() {
