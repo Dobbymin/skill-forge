@@ -13,7 +13,7 @@ pub struct Project {
 
 // Drop inherited Git overrides so a hook or CI environment cannot accidentally
 // identify every transcript as the caller's repository.
-fn git_at(dir: &Path) -> Command {
+pub fn git_at(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).stdin(Stdio::null());
     for (k, _) in std::env::vars_os() {
