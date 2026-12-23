@@ -633,7 +633,23 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             let state = fs::read_to_string(dir.join("state.json")).unwrap();
             assert!(state.contains(&id) && !state.contains("REJECTED"));
         }
-        assert_eq!(fs::read_to_string(draft).unwrap(), original);
+        assert_eq!(fs::read_to_string(&draft).unwrap(), original);
+
+        // A skill the user added under the draft's name is a settled conflict, not a retry.
+        let id = "00000000-0000-4000-8000-000000000098";
+        f.log(
+            &format!("{id}.jsonl"),
+            &[(repo.clone(), "another synthetic correction")],
+            30000,
+        );
+        fs::create_dir_all(repo.join(".agents/skills/taken")).unwrap();
+        reply(json!({"action":"reinforce","draft":"taken"}));
+        let before = calls();
+        assert!(!run().status.success());
+        assert!(run().status.success(), "colliding draft was sent again");
+        assert_eq!(calls(), before + 1);
+        assert_eq!(fs::read_to_string(&draft).unwrap(), original);
+        reply(json!({"action":"REJECTED"}));
 
         // A grown session that already counts as evidence must still report a refusal.
         f.log(
@@ -854,6 +870,32 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             );
             assert!(!other.join(rel).exists());
         }
+
+        // An unreadable managed file is retried; one the user edited settles the patch.
+        let managed = dir.join("skills").join(n).join("SKILL.md");
+        let calls = || fs::read_to_string(f.root.join("calls")).unwrap().len();
+        let run = || command(&f, &repo, &[]).output().unwrap().status.success();
+        let id3 = "00000000-0000-4000-8000-000000000003";
+        f.log(
+            &format!("{id3}.jsonl"),
+            &[(repo.clone(), "third synthetic correction")],
+            30000,
+        );
+        reply(
+            json!({"action":"patch","target_skill":n,"diff_summary":"update","updated_content":"REJECTED"}),
+        );
+        let state = || fs::read_to_string(dir.join("state.json")).unwrap();
+        let before = calls();
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!run());
+        assert!(!state().contains(id3));
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&managed, "edited by the user").unwrap();
+        assert!(!run());
+        assert!(run(), "patch for an edited skill was sent again");
+        assert_eq!(calls(), before + 2);
+        assert!(state().contains(id3) && !state().contains("REJECTED"));
+        assert_eq!(fs::read_to_string(managed).unwrap(), "edited by the user");
     }
     #[test]
     fn v1_synthetic_lifecycle() {
