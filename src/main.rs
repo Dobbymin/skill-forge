@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod cancel;
 mod distill;
 mod draft;
 mod extract;
@@ -51,6 +53,9 @@ enum Cmd {
     Promote { name: String },
     /// Distill recent quiet sessions of registered repositories
     Run {
+        /// Only collect sessions belonging to this registered Git repository
+        #[arg(long)]
+        project: Option<PathBuf>,
         /// Print decisions without updating local state
         #[arg(long)]
         dry_run: bool,
@@ -87,6 +92,7 @@ fn main() -> Result<()> {
         #[cfg(unix)]
         Cmd::Remove { name, kind } => manage::remove(&home, &name, kind),
         Cmd::Run {
+            project,
             dry_run,
             show_input,
             model,
@@ -99,6 +105,7 @@ fn main() -> Result<()> {
             &model,
             include_user_context,
             &plugin_root,
+            project.as_deref(),
         ),
     }
 }
@@ -147,11 +154,18 @@ fn run(
     model: &str,
     include_user: bool,
     plugins: &[PathBuf],
+    scope: Option<&Path>,
 ) -> Result<()> {
+    #[cfg(unix)]
+    cancel::install()?;
     let (show_input, dry_run) = mode;
     let persist = !show_input && !dry_run;
     known::validate(claude, include_user, plugins)?;
-    let projects = project::load(home);
+    let mut projects = project::load(home);
+    if let Some(root) = scope {
+        let id = project::common_dir(root).context("selected project is not a Git repository")?;
+        projects.retain(|p| p.git_dir == id);
+    }
     if projects.is_empty() {
         bail!("no registered repository, run `skill-forge init` inside one");
     }
@@ -165,6 +179,8 @@ fn run(
     let mut done = 0;
     let mut failed = 0;
     for log in recent_logs(claude, SystemTime::now())? {
+        #[cfg(unix)]
+        cancel::check()?;
         if done == MAX_SESSIONS {
             break;
         }
@@ -255,6 +271,8 @@ fn run(
             println!("ERROR: invalid managed target");
             continue;
         }
+        #[cfg(unix)]
+        cancel::check()?;
         if persist {
             let Some(id) = id else {
                 continue;
