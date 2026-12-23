@@ -10,8 +10,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// A longer instruction file cannot be judged in full, so nothing is installed.
-const INSTRUCTIONS: u64 = 64 * 1024;
+/// Longer instructions cannot be judged in full, so nothing is installed.
+const INSTRUCTIONS: u64 = 128 * 1024;
 const IDLE: Duration = Duration::from_secs(14 * 24 * 3600);
 
 // The manual review escapes these for the reader. Nobody reads here, so refuse them.
@@ -103,6 +103,7 @@ pub fn apply(home: &Path, claude: &Path, dir: &Path, model: &str) -> Result<()> 
         .map(|(n, _)| n.clone())
         .collect();
     for n in orphans {
+        cancel::check()?;
         let result = rehome(&p, &main, &mut s, &n);
         report(&n, result.map(|()| format!("MOVED: {n}")));
     }
@@ -224,25 +225,59 @@ fn refusal(
     }
 }
 
-/// The whole of CLAUDE.md and AGENTS.md. Collection sends only a part, and skips links.
+/// Every project instruction Claude Code loads, in full. Collection sends only a part.
 fn instructions(root: &Path) -> Result<String> {
+    static IMPORT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:^|\s)@([^\s`]+)").expect("import pattern"));
+    let mut queue: Vec<PathBuf> = ["AGENTS.md", ".claude/CLAUDE.md", "CLAUDE.md"]
+        .map(|name| root.join(name))
+        .into();
+    let mut folders = vec![root.join(".claude/rules")];
+    while let Some(dir) = folders.pop() {
+        if is_missing(&dir) {
+            continue;
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            // Follows links: skipping a linked folder would hide its rules from the reviewer.
+            if fs::metadata(&path)?.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "md") {
+                queue.push(path);
+            }
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut text = String::new();
-    for name in ["CLAUDE.md", "AGENTS.md"] {
-        let path = match fs::canonicalize(root.join(name)) {
-            Ok(path) => path,
-            Err(e) if absent(&e) && is_missing(&root.join(name)) => continue,
-            Err(e) => return Err(e).context("cannot read project instructions"),
-        };
+    let mut size = 0;
+    while let Some(path) = queue.pop() {
+        if is_missing(&path) {
+            continue;
+        }
+        let path = fs::canonicalize(path).context("cannot read project instructions")?;
         if !seen.insert(path.clone()) {
             continue;
         }
         let meta = fs::metadata(&path)?;
+        size += meta.len();
         ensure!(
-            path.starts_with(root) && meta.is_file() && meta.len() <= INSTRUCTIONS,
+            path.starts_with(root) && meta.is_file() && size <= INSTRUCTIONS,
             "project instructions are outside the repository or too large to review"
         );
-        text.push_str(&crate::redact::redact(&fs::read_to_string(&path)?));
+        let body = fs::read_to_string(&path)?;
+        for name in IMPORT.captures_iter(&body) {
+            let name = name[1].trim_end_matches(['.', ',', ';', ':', ')']);
+            ensure!(
+                !name.starts_with("~/"),
+                "project instructions import a file outside the repository"
+            );
+            // Most other `@words` are mentions or package names, not files.
+            let import = path.parent().context("no parent directory")?.join(name);
+            if import.is_file() {
+                queue.push(import);
+            }
+        }
+        text.push_str(&crate::redact::redact(&body));
         text.push('\n');
     }
     Ok(text)

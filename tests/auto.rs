@@ -384,6 +384,18 @@ fn reviewer_sees_linked_long_instructions_and_installed_skills() {
     )
     .unwrap();
     std::os::unix::fs::symlink("AGENTS.md", f.repo.join("CLAUDE.md")).unwrap();
+    fs::create_dir_all(f.repo.join(".claude/rules/deep")).unwrap();
+    fs::create_dir_all(f.repo.join("docs")).unwrap();
+    for (name, text) in [
+        (
+            ".claude/CLAUDE.md",
+            "NESTED_RULE @../docs/more.md, @types/node",
+        ),
+        (".claude/rules/deep/a.md", "FOLDER_RULE"),
+        ("docs/more.md", "IMPORTED_RULE @more.md"),
+    ] {
+        fs::write(f.repo.join(name), text).unwrap();
+    }
     let mut state = f.state();
     let ids = [3, 4].map(|i| format!("00000000-0000-4000-8000-{i:012}"));
     for id in &ids {
@@ -397,12 +409,16 @@ fn reviewer_sees_linked_long_instructions_and_installed_skills() {
     fs::remove_file(f.tmp.join("calls")).unwrap();
     assert!(f.auto().0 && f.linked("second"));
     let input = fs::read_to_string(f.tmp.join("calls")).unwrap();
-    assert_eq!(input.matches("LAST_RULE").count(), 1);
+    for rule in ["LAST_RULE", "NESTED_RULE", "FOLDER_RULE", "IMPORTED_RULE"] {
+        assert_eq!(input.matches(rule).count(), 1, "{rule}");
+    }
     assert!(input.contains("fixture steps") && input.contains("second steps"));
 
     fs::remove_file(f.repo.join("CLAUDE.md")).unwrap();
-    fs::write(f.repo.join("CLAUDE.md"), "x".repeat(70_000)).unwrap();
+    fs::write(f.repo.join("CLAUDE.md"), "x".repeat(140_000)).unwrap();
     f.patch("better steps");
+    assert!(!f.auto().0);
+    fs::write(f.repo.join("CLAUDE.md"), "@~/private.md").unwrap();
     assert!(!f.auto().0);
     assert_eq!(
         f.state()["active"]["check-first"]["content"],
