@@ -236,27 +236,53 @@ fn run(
             println!("{input}");
             continue;
         }
-        let decision = match distill::distill(&prompt, &input, model, home) {
-            Ok(distill::Decision::Create { ref name, .. })
-                if known.contains(name) || local_skill_path_occupied(&root, name) =>
-            {
-                distill::Decision::Skip {
-                    reason: "같은 이름의 스킬이 이미 있습니다.".into(),
-                }
-            }
-            Ok(value) => value,
+        let answer = match distill::distill(&prompt, &input, model, home) {
+            Ok(answer) => answer,
             Err(err) => {
                 failed += 1;
                 println!("ERROR: {err:#}");
                 continue;
             }
         };
-        let decision = if id.is_some_and(|s| store.already_counted(s)) {
-            distill::Decision::Skip {
-                reason: "이미 근거로 센 세션입니다.".into(),
+        let answer = match answer {
+            Ok(distill::Decision::Create { ref name, .. })
+                if known.contains(name) || local_skill_path_occupied(&root, name) =>
+            {
+                Ok(distill::Decision::Skip {
+                    reason: "같은 이름의 스킬이 이미 있습니다.".into(),
+                })
             }
+            other => other,
+        };
+        let answer = if id.is_some_and(|s| store.already_counted(s)) {
+            Ok(distill::Decision::Skip {
+                reason: "이미 근거로 센 세션입니다.".into(),
+            })
         } else {
-            decision
+            answer
+        };
+        let checked = answer.and_then(|decision| {
+            draft::apply(
+                &mut store.index.drafts.clone(),
+                &store.index.active,
+                id.unwrap_or("preview"),
+                &decision,
+            )?;
+            Ok(decision)
+        });
+        let decision = match checked {
+            Ok(decision) => decision,
+            Err(err) => {
+                failed += 1;
+                println!("ERROR: rejected answer: {err:#}");
+                if !persist {
+                    continue;
+                }
+                // Checkpoint the refusal as a skip, or every run would send this session again.
+                distill::Decision::Skip {
+                    reason: String::new(),
+                }
+            }
         };
         if let distill::Decision::Reinforce { draft } = &decision
             && !store.index.active.contains_key(draft)
@@ -298,19 +324,6 @@ fn run(
                 }
             }
         } else {
-            let mut preview = store.index.drafts.clone();
-            if draft::apply(
-                &mut preview,
-                &store.index.active,
-                id.unwrap_or("preview"),
-                &decision,
-            )
-            .is_err()
-            {
-                failed += 1;
-                println!("ERROR: conflicting proposal or missing draft");
-                continue;
-            }
             match decision {
                 distill::Decision::Reinforce { draft } => println!("REINFORCE: {draft}"),
                 distill::Decision::Patch {

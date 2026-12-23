@@ -588,6 +588,48 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xxxxxx");
     }
     #[test]
+    fn rejected_answers_are_checkpointed_and_never_resent() {
+        let (f, repo, dir) = setup();
+        let reply = |v: serde_json::Value| {
+            fs::write(
+                f.root.join("decision"),
+                json!({"is_error":false,"subtype":"success","structured_output":v}).to_string(),
+            )
+            .unwrap()
+        };
+        let calls = || fs::read_to_string(f.root.join("calls")).unwrap().len();
+        let run = || command(&f, &repo, &[]).output().unwrap();
+        reply(json!({"action":"create","name":"taken","description":"first","content":"first"}));
+        assert!(run().status.success());
+        let draft = dir.join("_drafts/taken/SKILL.md");
+        let original = fs::read_to_string(&draft).unwrap();
+        for (i, bad) in [
+            json!({"action":"create","name":"taken","description":"REJECTED","content":"REJECTED"}),
+            json!({"action":"create","name":"leaky","description":"REJECTED","content":"x@example.invalid"}),
+            json!({"action":"reinforce","draft":"missing"}),
+            json!({"action":"patch","target_skill":"taken","diff_summary":"REJECTED","updated_content":"REJECTED"}),
+            json!({"action":"REJECTED"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("00000000-0000-4000-8000-{:012}", i + 2);
+            f.log(
+                &format!("{id}.jsonl"),
+                &[(repo.clone(), "another synthetic correction")],
+                30000,
+            );
+            reply(bad);
+            let before = calls();
+            assert!(!run().status.success(), "rejection {i} must be reported");
+            assert!(run().status.success(), "rejection {i} must not repeat");
+            assert_eq!(calls(), before + 1, "rejection {i} was sent again");
+            let state = fs::read_to_string(dir.join("state.json")).unwrap();
+            assert!(state.contains(&id) && !state.contains("REJECTED"));
+        }
+        assert_eq!(fs::read_to_string(draft).unwrap(), original);
+    }
+    #[test]
     fn overlapping_saves_call_model_once() {
         let (f, repo, dir) = setup();
         let marker = f.root.join("hold");
