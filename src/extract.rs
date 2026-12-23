@@ -145,3 +145,42 @@ mod tests {
         assert!(extract(r#"{"type":"user","cwd":"/r","message":{"content":"x"}}"#).is_none());
     }
 }
+
+#[cfg(test)]
+mod privacy_contract {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn only_typed_text_and_masked_diagnostics_reach_input() {
+        let rows=[
+            json!({"type":"user","cwd":"/r","turnOrigin":"human","message":{"content":[{"type":"text","text":"합성 요청"},{"type":"image","text":"DO_NOT_FORWARD"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"앞 <system-reminder>DO_NOT_FORWARD</system-reminder> 뒤"},{"type":"tool_use","name":"someone@example.invalid","input":{"text":"DO_NOT_FORWARD"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","content":"DO_NOT_FORWARD"},{"type":"tool_result","is_error":true,"content":"error <pasted_content>DO_NOT_FORWARD"}]}}),
+            json!({"type":"user","turnOrigin":"human","message":{"content":"마지막 <system-reminder>DO_NOT_FORWARD"}}),
+        ].map(|r|r.to_string()).join("\n");
+        let out = extract(&rows).unwrap().transcript;
+        assert!(out.contains("합성 요청") && out.contains("TOOL_ERROR: error"));
+        assert!(!out.contains("DO_NOT_FORWARD") && !out.contains("@example"));
+        assert_eq!(clip("가나다라", 3).chars().count(), 3);
+        assert!(clip("가", 0).is_empty());
+    }
+    #[test]
+    fn never_forwards_body_of_a_pem_block_split_between_turns() {
+        let chunks = [
+            "메시지",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "FAKE_PRIVATE_MATERIAL",
+            "-----END OPENSSH PRIVATE KEY-----",
+            "보존할 문장",
+        ];
+        let rows = chunks
+            .map(|s| {
+                json!({"type":"user","cwd":"/r","turnOrigin":"human","message":{"content":s}})
+                    .to_string()
+            })
+            .join("\n");
+        let out = extract(&rows).unwrap().transcript;
+        assert!(!out.contains("FAKE_PRIVATE_MATERIAL"));
+        assert!(out.contains("보존할 문장"));
+    }
+}

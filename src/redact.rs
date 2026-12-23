@@ -54,3 +54,23 @@ mod tests {
         assert_eq!(redact(prose), prose);
     }
 }
+
+#[cfg(test)]
+mod variations {
+    #[test]
+    fn masks_whole_quoted_values_short_tokens_and_other_home_paths() {
+        let sample = "API_KEY='temporary value' PASSWORD=abc Bearer shortkey /Users/synthetic/projects /home/example/work";
+        let safe = super::redact(sample);
+        for forbidden in [
+            "temporary",
+            " value",
+            "=abc",
+            "shortkey",
+            "/Users/synthetic",
+            "/home/example",
+        ] {
+            assert!(!safe.contains(forbidden));
+        }
+        assert_eq!(super::redact(&safe), safe);
+    }
+}

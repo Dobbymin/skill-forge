@@ -111,3 +111,19 @@ mod tests {
         assert!(parse(&Value::Null).is_err());
     }
 }
+
+#[cfg(test)]
+mod decision_privacy {
+    use super::*;
+    #[test]
+    fn skip_and_invalid_decisions_never_expose_model_supplied_values() {
+        for v in [
+            json!({"action":"skip","reason":"synthetic@example.invalid"}),
+            json!({"action":"synthetic@example.invalid"}),
+            json!({"action":"create","name":"synthetic@example.invalid","description":"d","content":"c"}),
+        ] {
+            let err = parse(&v).expect_err("rejected without echoing input");
+            assert!(!format!("{err:#}").contains("synthetic@example.invalid"));
+        }
+    }
+}
