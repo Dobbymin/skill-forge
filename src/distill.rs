@@ -60,9 +60,7 @@ pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Res
     let out = child.wait_with_output()?;
     let envelope: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
     if !out.status.success() {
-        let message = envelope["result"].as_str().map(String::from);
-        let message = message.unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).into_owned());
-        bail!("claude failed ({}): {message}", out.status);
+        bail!("claude failed ({})", out.status);
     }
     parse(&envelope["structured_output"])
 }
@@ -70,7 +68,10 @@ pub fn distill(system_prompt: &str, input: &str, model: &str, cwd: &Path) -> Res
 /// Trust boundary: the name becomes a file path and the text is later loaded by agents.
 fn parse(value: &Value) -> Result<Decision> {
     let decision =
-        Decision::deserialize(value).with_context(|| format!("bad decision: {value}"))?;
+        Decision::deserialize(value).map_err(|_| anyhow::anyhow!("invalid structured decision"))?;
+    if let Decision::Skip { reason } = &decision {
+        ensure!(redact(reason) == *reason, "rejected: sensitive decision");
+    }
     if let Decision::Create {
         name,
         description,
@@ -79,14 +80,15 @@ fn parse(value: &Value) -> Result<Decision> {
     {
         ensure!(
             (1..=64).contains(&name.len())
+                && redact(name) == *name
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "rejected: invalid skill name {name:?}"
+            "rejected: invalid skill name"
         );
         ensure!(
             redact(description) == *description && redact(content) == *content,
-            "rejected: {name} contains a secret, email or home path"
+            "rejected: sensitive decision"
         );
     }
     Ok(decision)
@@ -109,5 +111,21 @@ mod tests {
             Ok(Decision::Skip { .. })
         ));
         assert!(parse(&Value::Null).is_err());
+    }
+}
+
+#[cfg(test)]
+mod decision_privacy {
+    use super::*;
+    #[test]
+    fn skip_and_invalid_decisions_never_expose_model_supplied_values() {
+        for v in [
+            json!({"action":"skip","reason":"synthetic@example.invalid"}),
+            json!({"action":"synthetic@example.invalid"}),
+            json!({"action":"create","name":"synthetic@example.invalid","description":"d","content":"c"}),
+        ] {
+            let err = parse(&v).expect_err("rejected without echoing input");
+            assert!(!format!("{err:#}").contains("synthetic@example.invalid"));
+        }
     }
 }

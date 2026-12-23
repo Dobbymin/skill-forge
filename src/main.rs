@@ -74,8 +74,8 @@ fn init(home: &Path) -> Result<()> {
     }
     println!(
         "registered {}\nprompt: {}",
-        git_dir.display(),
-        prompt.display()
+        redact::redact(&git_dir.to_string_lossy()),
+        redact::redact(&prompt.to_string_lossy())
     );
     Ok(())
 }
@@ -84,7 +84,7 @@ fn init(home: &Path) -> Result<()> {
 fn recent_logs(claude: &Path, now: SystemTime) -> Result<Vec<PathBuf>> {
     let dir = claude.join("projects");
     let mut logs: Vec<(SystemTime, PathBuf)> = fs::read_dir(&dir)
-        .with_context(|| format!("cannot read {}", dir.display()))?
+        .context("cannot read session index")?
         .flatten()
         .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|d| fs::read_dir(d.path()).ok())
@@ -124,7 +124,7 @@ fn known(claude: &Path, root: &Path) -> String {
             };
             out += &format!(
                 "- {}: {}\n",
-                skill.file_name().to_string_lossy(),
+                extract::clip(&skill.file_name().to_string_lossy(), 64),
                 extract::clip(description, 100)
             );
         }
@@ -145,9 +145,12 @@ fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> 
         bail!("no registered repository, run `skill-forge init` inside one");
     }
     let prompt_file = home.join("prompts/distill.md");
-    let prompt = fs::read_to_string(&prompt_file)
-        .with_context(|| format!("cannot read {}", prompt_file.display()))?;
+    let prompt = fs::read_to_string(&prompt_file).context("cannot read distillation prompt")?;
 
+    ensure!(
+        redact::redact(&prompt) == prompt,
+        "distillation prompt contains sensitive data; edit the local prompt"
+    );
     let mut done = 0;
     let mut failed = 0;
     for log in recent_logs(claude, SystemTime::now())? {
@@ -169,16 +172,8 @@ fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> 
             known(claude, &root),
             session.transcript
         );
-        let id = log
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        println!(
-            "\n=== {id} ({}, {} chars)",
-            redact::redact(&session.cwd),
-            input.chars().count()
-        );
+        // The log filename is caller-controlled and may itself contain a secret.
+        println!("\n=== session {done} ({} chars)", input.chars().count());
         if show_input {
             println!("{input}");
             continue;
