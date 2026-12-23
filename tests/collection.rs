@@ -465,3 +465,171 @@ fn one_unreadable_scope_does_not_block_other_registered_projects() {
     assert!(out.contains("GOOD_PROJECT") && out.contains("2 session(s), 1 error(s)"));
     assert!(!out.contains("BAD_TRANSCRIPT_MUST_NOT_APPEAR"));
 }
+
+#[cfg(unix)]
+mod persistence {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    fn setup() -> (Fixture, PathBuf, PathBuf) {
+        let f = Fixture::new();
+        let repo = f.repo("persistence");
+        f.cli(&repo, &["init"]);
+        f.log(
+            &format!("{ID}.jsonl"),
+            &[(repo.clone(), "fixture input, never persisted")],
+            30000,
+        );
+        let bin = f.root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let mock = bin.join("claude");
+        fs::write(&mock,r#"#!/bin/sh
+set -eu
+cat >/dev/null
+printf x >> "$HOME/calls"
+if test -e "$HOME/fail"; then exit 7; fi
+if test -e "$HOME/break-save"; then for dir in "$HOME"/forge/projects/repo-*; do mkdir "$dir/state.json"; done; fi
+if test -e "$HOME/hold"; then touch "$HOME/entered"; while test -e "$HOME/hold"; do sleep 0.05; done; fi
+printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"action":"skip","reason":"fixture reason, never persisted"}}'
+"#).unwrap();
+        fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry = fs::read_dir(f.root.join("forge/projects"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        (f, repo, registry)
+    }
+    fn command(f: &Fixture, repo: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_skill-forge"));
+        cmd.current_dir(repo)
+            .arg("run")
+            .args(args)
+            .env("HOME", &f.root)
+            .env("SKILL_FORGE_HOME", f.root.join("forge"))
+            .env("CLAUDE_CONFIG_DIR", f.root.join("claude"))
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(f.root.join("bin"))
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            );
+        cmd
+    }
+    #[test]
+    fn checkpoints_only_after_durable_success_and_replaces_grown_session() {
+        let (f, repo, dir) = setup();
+        let state = dir.join("state.json");
+        for flag in ["--show-input", "--dry-run"] {
+            assert!(
+                command(&f, &repo, &[flag])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert!(!state.exists());
+        }
+        let marker = f.root.join("fail");
+        fs::write(&marker, "").unwrap();
+        assert!(!command(&f, &repo, &[]).output().unwrap().status.success());
+        assert!(!state.exists());
+        fs::remove_file(marker).unwrap();
+        let marker = f.root.join("break-save");
+        fs::write(&marker, "").unwrap();
+        assert!(!command(&f, &repo, &[]).output().unwrap().status.success());
+        assert!(state.is_dir());
+        fs::remove_file(marker).unwrap();
+        fs::remove_dir(&state).unwrap();
+        fs::write(dir.join(".state-interrupted"), "incomplete").unwrap();
+        assert!(command(&f, &repo, &[]).output().unwrap().status.success());
+        let original = fs::read_to_string(&state).unwrap();
+        assert!(!original.contains("never persisted"));
+        assert!(command(&f, &repo, &[]).output().unwrap().status.success());
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xxxx");
+        for flag in ["--show-input", "--dry-run"] {
+            assert!(
+                command(&f, &repo, &[flag])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert_eq!(fs::read_to_string(&state).unwrap(), original);
+        }
+        f.log(
+            &format!("{ID}.jsonl"),
+            &[
+                (repo.clone(), "fixture input, never persisted"),
+                (repo.clone(), "next turn"),
+            ],
+            30000,
+        );
+        assert!(command(&f, &repo, &[]).output().unwrap().status.success());
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        assert_eq!(data["sessions"].as_object().unwrap().len(), 1);
+        let log = f
+            .root
+            .join("claude/projects/bucket")
+            .join(format!("{ID}.jsonl"));
+        assert_eq!(
+            data["sessions"][ID]["offset"],
+            fs::metadata(log).unwrap().len()
+        );
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xxxxxx");
+    }
+    #[test]
+    fn overlapping_saves_call_model_once() {
+        let (f, repo, dir) = setup();
+        let marker = f.root.join("hold");
+        fs::write(&marker, "").unwrap();
+        let mut a = command(&f, &repo, &[]).spawn().unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !f.root.join("entered").exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let start = f.root.join("entered").exists();
+        let mut b = command(&f, &repo, &[]).spawn().unwrap();
+        fs::remove_file(marker).unwrap();
+        assert!(a.wait().unwrap().success());
+        assert!(b.wait().unwrap().success());
+        assert!(start);
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "x");
+        assert!(dir.join("state.json").is_file());
+    }
+    #[test]
+    fn refuses_state_in_worktree_before_model_call() {
+        let (f, repo, _) = setup();
+        let bad = repo.join("bad-home");
+        let mut init = Command::new(env!("CARGO_BIN_EXE_skill-forge"));
+        assert!(
+            init.current_dir(&repo)
+                .arg("init")
+                .env("HOME", &f.root)
+                .env("SKILL_FORGE_HOME", &bad)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            !command(&f, &repo, &[])
+                .env("SKILL_FORGE_HOME", &bad)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!f.root.join("calls").exists());
+        assert!(
+            fs::read_dir(bad.join("projects")).unwrap().all(|d| !d
+                .unwrap()
+                .path()
+                .join("state.json")
+                .exists())
+        );
+    }
+}

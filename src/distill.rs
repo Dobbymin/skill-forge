@@ -1,10 +1,10 @@
 use crate::redact::redact;
 use anyhow::{Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Decision {
     Skip {

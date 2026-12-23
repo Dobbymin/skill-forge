@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 pub struct Project {
     pub git_dir: PathBuf,
+    pub store: PathBuf,
 }
 
 // Drop inherited Git overrides so a hook or CI environment cannot accidentally
@@ -49,16 +50,23 @@ pub fn load(home: &Path) -> Vec<Project> {
             !entry.file_name().to_string_lossy().starts_with('.')
                 && entry.file_type().is_ok_and(|t| t.is_dir())
         })
-        .filter_map(|entry| fs::read_to_string(entry.path().join("git-dir")).ok())
-        .filter_map(|s| {
+        .filter_map(|entry| {
+            let marker = entry.path().join("git-dir");
+            if !fs::symlink_metadata(&marker).ok()?.is_file() {
+                return None;
+            }
+            let s = fs::read_to_string(marker).ok()?;
             let p = Path::new(&s);
             if !p.is_absolute() {
                 return None;
             }
-            fs::canonicalize(p).ok().filter(|full| full == p)
+            let git_dir = fs::canonicalize(p).ok().filter(|full| full == p)?;
+            Some(Project {
+                git_dir,
+                store: entry.path(),
+            })
         })
-        .filter(|p| seen.insert(p.clone()))
-        .map(|git_dir| Project { git_dir })
+        .filter(|p| seen.insert(p.git_dir.clone()))
         .collect()
 }
 
