@@ -850,4 +850,52 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         assert!(command(&f, &repo, &[]).output().unwrap().status.success());
         assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xx");
     }
+    #[test]
+    fn scoped_batch_cancels_without_checkpoint_and_skips_other_registered_repos() {
+        use std::time::{Duration, Instant};
+        let (f, repo, store) = setup();
+        let other = f.repo("other");
+        f.cli(&other, &["init"]);
+        let id2 = "00000000-0000-4000-8000-000000000002";
+        f.log(
+            &format!("{id2}.jsonl"),
+            &[(other.clone(), "Different synthetic correction.")],
+            30000,
+        );
+        let run = |p: &Path| command(&f, &repo, &["--project", p.to_str().unwrap()]);
+        fs::write(f.root.join("hold"), "").unwrap();
+        let mut child = run(&repo).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f.root.join("entered").exists() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                assert!(!s.success());
+                break;
+            }
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!store.join("state.json").exists());
+        fs::remove_file(f.root.join("hold")).unwrap();
+        assert!(run(&repo).output().unwrap().status.success());
+        assert!(run(&repo).output().unwrap().status.success());
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xx");
+        let index = fs::read_to_string(store.join("state.json")).unwrap();
+        assert!(index.contains(ID) && !index.contains(id2));
+        let missing = f.repo("not-registered");
+        assert!(!run(&missing).output().unwrap().status.success());
+        assert!(run(&other).output().unwrap().status.success());
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xxx");
+    }
 }

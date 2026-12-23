@@ -28,6 +28,6 @@ jobs:
           case "$TASK" in
             lint) cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings ;;
             typecheck) cargo check --locked --all-targets ;;
-            test) cargo test --locked ;;
+            test) cargo test --locked && python3 -B -m unittest discover -s tests -p 'test_launchd.py' ;;
             *) exit 1 ;;
           esac

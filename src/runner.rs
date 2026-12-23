@@ -80,6 +80,7 @@ fn bounded(
     out_limit: usize,
     err_limit: usize,
 ) -> Result<Vec<u8>> {
+    crate::cancel::check()?;
     let (mut control, stdin) = pipe()?;
     let (mut stdout, out) = pipe()?;
     let (mut stderr, err) = pipe()?;
@@ -124,6 +125,7 @@ fn bounded(
     let mut finished = false;
     let mut buf = [0_u8; 8192];
     loop {
+        crate::cancel::check()?;
         ensure!(start.elapsed() < timeout, "CLI timed out");
         let mut progress = false;
         if !finished && !input_closed {
