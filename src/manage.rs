@@ -299,16 +299,19 @@ fn snapshot(p: &Project, root: &Path, store: &Store, n: &str) -> Result<Promotio
 }
 // Render invisible direction changes explicitly so the confirmation cannot hide reversed text.
 fn visible(line: &str) -> String {
-    let mut out = String::new();
-    for c in line.chars() {
-        if matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}')
-        {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    // Preserve ordinary Korean and spaces, but make display controls, default-ignorable
+    // characters, separators, and literal backslashes unambiguous in the approval view.
+    static HIDDEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Z}\p{Default_Ignorable_Code_Point}\\]")
+            .expect("Unicode display classes")
+    });
+    HIDDEN
+        .replace_all(line, |c: &regex::Captures<'_>| match &c[0] {
+            " " => " ".to_owned(),
+            "\\" => "\\\\".to_owned(),
+            s => s.chars().flat_map(char::escape_unicode).collect(),
+        })
+        .into_owned()
 }
 fn show(c: &Promotion) {
     println!(
@@ -408,11 +411,6 @@ fn recover(p: &Project, root: &Path, s: &Store) -> Result<bool> {
             old.as_deref().map(str::as_bytes),
             Some(new.as_bytes()),
         )?;
-        restore_file(
-            &exclude(p)?,
-            c.exclude.as_deref(),
-            c.new_exclude().as_deref(),
-        )?;
         if old.is_none() {
             for scope in SCOPES {
                 if let Some(t) = link_target(root, scope, n)? {
@@ -427,6 +425,12 @@ fn recover(p: &Project, root: &Path, s: &Store) -> Result<bool> {
                 }
             }
         }
+        // Do not unignore the paths until both managed links are gone.
+        restore_file(
+            &exclude(p)?,
+            c.exclude.as_deref(),
+            c.new_exclude().as_deref(),
+        )?;
     }
     fs::remove_file(path)?;
     flush_dir(&s.dir)?;
@@ -707,6 +711,56 @@ mod tests {
         assert!(install_with(&f.p, &c, &mut s, || Ok(())).is_err());
         assert!(s.index.active.is_empty() && !s.dir.join(JOURNAL).exists());
         assert_eq!(bytes(&ex).unwrap(), previous);
+        for scope in SCOPES {
+            assert!(link_target(&f.root, scope, n).unwrap().is_none());
+        }
+    }
+    #[test]
+    fn approval_renders_invisible_characters_and_literal_escapes_differently() {
+        for ch in [
+            '\u{1b}',
+            '\r',
+            '\u{8}',
+            '\u{7f}',
+            '\u{9b}',
+            '\u{ad}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2060}',
+            '\u{202e}',
+            '\u{e0041}',
+            '\t',
+        ] {
+            let expected: String = ch.escape_unicode().collect();
+            assert_eq!(visible(&ch.to_string()), expected);
+            assert_ne!(visible(&expected), expected);
+        }
+        assert_eq!(visible("프로젝트 스킬"), "프로젝트 스킬");
+    }
+    #[test]
+    fn rollback_keeps_ignore_rules_until_links_are_safely_removed() {
+        let f = Case::new("rollback-visibility");
+        let n = "private-link";
+        let mut s = Store::open(&f.p.store).unwrap();
+        f.ready(n, &mut s, 1);
+        let c = snapshot(&f.p, &f.root, &s, n).unwrap();
+        let link = f.root.join(".claude/skills").join(n);
+        let ex = exclude(&f.p).unwrap();
+        let before = bytes(&ex).unwrap();
+        assert!(
+            install_with(&f.p, &c, &mut s, || {
+                fs::remove_file(&link)?;
+                fs::write(&link, "user edit")?;
+                anyhow::bail!("synthetic failure")
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&link).unwrap(), "user edit");
+        assert_eq!(bytes(&ex).unwrap(), c.new_exclude());
+        assert!(s.dir.join(JOURNAL).exists());
+        fs::rename(&link, f.tmp.join("preserved-user-file")).unwrap();
+        assert!(recover(&f.p, &f.root, &s).unwrap());
+        assert_eq!(bytes(&ex).unwrap(), before);
         for scope in SCOPES {
             assert!(link_target(&f.root, scope, n).unwrap().is_none());
         }
