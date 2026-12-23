@@ -144,11 +144,10 @@ fn run(
         if done == MAX_SESSIONS {
             break;
         }
-        // Only Claude UUID logs have a durable identity. Ignore unrelated top-level
-        // files before reading them, not as a recurring batch error.
-        if persist && state::session_id(&log).is_none() {
+        let id = state::session_id(&log);
+        if persist && id.is_none() {
             continue;
-        }
+        } // Discard non-UUID logs before opening or sending anything.
         let Ok(file) = fs::File::open(&log) else {
             continue;
         };
@@ -168,7 +167,6 @@ fn run(
             println!("ERROR: cannot safely open project state");
             continue;
         };
-        let id = state::session_id(&log);
         let Ok(offset) = reader.stream_position() else {
             failed += 1;
             continue;
@@ -213,6 +211,13 @@ fn run(
                 continue;
             }
         };
+        let decision = if id.is_some_and(|s| store.already_counted(s)) {
+            distill::Decision::Skip {
+                reason: "이미 근거로 센 세션입니다.".into(),
+            }
+        } else {
+            decision
+        };
         if let distill::Decision::Reinforce { draft } = &decision
             && !store.index.active.contains_key(draft)
             && (known.contains(draft) || local_skill_path_occupied(&root, draft))
@@ -252,7 +257,14 @@ fn run(
             }
         } else {
             let mut preview = store.index.drafts.clone();
-            if draft::apply(&mut preview, &store.index.active, "preview", &decision).is_err() {
+            if draft::apply(
+                &mut preview,
+                &store.index.active,
+                id.unwrap_or("preview"),
+                &decision,
+            )
+            .is_err()
+            {
                 failed += 1;
                 println!("ERROR: conflicting proposal or missing draft");
                 continue;
@@ -279,11 +291,25 @@ fn run(
 }
 
 fn local_skill_path_occupied(root: &Path, name: &str) -> bool {
-    [".claude",".agents"].iter().any(|scope|{
-        let mut path=root.to_path_buf();
-        for part in [*scope,"skills"]{path.push(part);match fs::symlink_metadata(&path){
-            Ok(m) if m.is_dir()=>(), Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return false,_=>return true,
-        }}
-        !matches!(fs::symlink_metadata(path.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-    })
+    for scope in [".claude", ".agents"] {
+        let mut path = root.to_path_buf();
+        let mut missing = false;
+        for part in [scope, "skills"] {
+            path.push(part);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => (),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing = true;
+                    break;
+                }
+                _ => return true,
+            }
+        }
+        if !missing
+            && !matches!(fs::symlink_metadata(path.join(name)),Err(err) if err.kind()==std::io::ErrorKind::NotFound)
+        {
+            return true;
+        }
+    }
+    false
 }

@@ -16,6 +16,8 @@ pub struct Index {
     pub active: Catalog,
     #[serde(default)]
     version: u8,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    quarantined_legacy: std::collections::BTreeSet<String>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
@@ -122,9 +124,38 @@ impl Index {
                 "invalid evidence attribution"
             );
         }
-        for e in self.sessions.values() {
-            crate::distill::validate(&e.decision)?;
+        for (id, e) in &self.sessions {
+            if self.version == 0 || self.quarantined_legacy.contains(id) {
+                let safe_legacy = match &e.decision {
+                    crate::distill::Decision::Skip { reason } => {
+                        crate::redact::redact(reason) == *reason
+                    }
+                    crate::distill::Decision::Create {
+                        name,
+                        description,
+                        content,
+                    } => {
+                        (1..=64).contains(&name.len())
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                            && [name.as_str(), description.as_str(), content.as_str()]
+                                .into_iter()
+                                .all(|s| crate::redact::redact(s) == s)
+                    }
+                    _ => false,
+                };
+                ensure!(safe_legacy, "invalid legacy decision");
+            } else {
+                crate::distill::validate(&e.decision)?;
+            }
         }
+        ensure!(
+            self.quarantined_legacy
+                .iter()
+                .all(|id| self.sessions.contains_key(id) && !seen.contains(id)),
+            "invalid legacy quarantine"
+        );
         Ok(())
     }
 }
@@ -160,22 +191,30 @@ impl Store {
         if store.index.version == 0 && !store.index.sessions.is_empty() {
             let mut next = store.index.clone();
             next.version = 1;
+            let mut groups: BTreeMap<&str, Vec<(&String, &Entry)>> = BTreeMap::new();
             for (id, e) in &next.sessions {
-                if let crate::distill::Decision::Create {
-                    name,
-                    description,
-                    content,
-                } = &e.decision
-                    && let Some(d) = next.drafts.get_mut(name)
-                {
-                    ensure!(
-                        d.description == *description && d.content == *content,
-                        "conflicting legacy proposals"
-                    );
-                    d.evidence.insert(id.clone());
-                } else {
-                    draft::apply(&mut next.drafts, &next.active, id, &e.decision)?;
+                if let crate::distill::Decision::Create { name, .. } = &e.decision {
+                    groups.entry(name).or_default().push((id, e));
                 }
+            }
+            for entries in groups.values() {
+                let sample = &entries[0].1.decision;
+                if crate::distill::validate(sample).is_err()
+                    || !entries.iter().all(|(_, e)| &e.decision == sample)
+                {
+                    next.quarantined_legacy
+                        .extend(entries.iter().map(|(id, _)| (*id).clone()));
+                    continue;
+                }
+                let crate::distill::Decision::Create { name, .. } = sample else {
+                    unreachable!()
+                };
+                draft::apply(&mut next.drafts, &next.active, entries[0].0, sample)?;
+                next.drafts
+                    .get_mut(name)
+                    .context("missing migrated draft")?
+                    .evidence
+                    .extend(entries.iter().skip(1).map(|(id, _)| (*id).clone()));
             }
             if write {
                 store.replace(next)?;
@@ -206,6 +245,14 @@ impl Store {
         }
         s
     }
+    // Appended records may change the model's proposal, but cannot earn another vote.
+    pub fn already_counted(&self, id: &str) -> bool {
+        self.index
+            .drafts
+            .values()
+            .chain(self.index.active.values())
+            .any(|d| d.evidence.contains(id))
+    }
     pub fn verify_decision(&self, d: &crate::distill::Decision) -> Result<()> {
         if let crate::distill::Decision::Reinforce { draft } = d {
             ensure!(self.index.drafts.contains_key(draft), "no such draft");
@@ -230,15 +277,28 @@ impl Store {
         offset: u64,
         decision: crate::distill::Decision,
     ) -> Result<()> {
+        let decision = if self.already_counted(id) {
+            crate::distill::Decision::Skip {
+                reason: String::new(),
+            }
+        } else {
+            decision
+        };
         self.verify_decision(&decision)?;
         let mut next = self.index.clone();
         next.version = 1;
         draft::apply(&mut next.drafts, &next.active, id, &decision)?;
+        next.quarantined_legacy.remove(id);
         next.sessions
             .insert(id.to_owned(), Entry { offset, decision });
         self.replace(next)
     }
     fn replace(&mut self, next: Index) -> Result<()> {
+        // A caller retaining this Store after a failed finish cannot overwrite a pending commit.
+        ensure!(
+            matches!(fs::symlink_metadata(self.dir.join("draft-transaction.json")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            "finish previous transaction before another write"
+        );
         next.validate()?;
         if next.drafts == self.index.drafts && next.active == self.index.active {
             atomic(&self.dir.join("state.json"), &serde_json::to_vec(&next)?)?;
@@ -382,6 +442,18 @@ mod tests {
         s.record(ids[0], 12, make()).unwrap();
         s.record(ids[0], 24, add()).unwrap();
         assert_eq!(s.index.drafts["check-first"].evidence.len(), 1);
+        s.record(
+            ids[0],
+            25,
+            Create {
+                name: "unrelated".into(),
+                description: "another".into(),
+                content: "more".into(),
+            },
+        )
+        .unwrap();
+        assert!(s.completed(ids[0], 25));
+        assert!(!s.index.drafts.contains_key("unrelated"));
         assert!(s.record(ids[1], 14, make()).is_err());
         assert!(
             s.record(
@@ -411,6 +483,21 @@ mod tests {
             &serde_json::to_vec(&pending).unwrap(),
         )
         .unwrap();
+        let original_journal = fs::read(temp.join("draft-transaction.json")).unwrap();
+        assert!(
+            s.record(
+                ids[2],
+                4,
+                Skip {
+                    reason: String::new()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(temp.join("draft-transaction.json")).unwrap(),
+            original_journal
+        );
         s.views(&pending, true).unwrap();
         drop(s); // Crash after the proposal view, before the checkpoint.
         assert!(Store::access(&temp, false).is_err());
@@ -483,6 +570,43 @@ mod tests {
         assert!(!temp.join("draft-transaction.json").exists());
         assert!(!temp.join("state.json").exists());
         drop(s);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn preserves_legacy_offsets_and_quarantines_conflicts_without_retransmission() {
+        let temp = std::env::temp_dir().join(format!("forge-draft-legacy-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let mut data = serde_json::Map::new();
+        for (i, n, t) in [
+            (1, "conflict", "one"),
+            (2, "conflict", "two"),
+            (3, "---", "old valid"),
+            (4, "offline", "valid"),
+        ] {
+            data.insert(format!("00000000-0000-4000-8000-{i:012}"),serde_json::json!({"offset":99,"decision":{"action":"create","name":n,"description":if i==3{"long\nlegacy"}else{"desc"},"content":t}}));
+        }
+        let raw = serde_json::to_vec(&serde_json::json!({"sessions":data})).unwrap();
+        fs::write(temp.join("state.json"), &raw).unwrap();
+        let preview = Store::access(&temp, false).unwrap();
+        assert_eq!(preview.index.quarantined_legacy.len(), 3);
+        assert_eq!(preview.index.drafts.len(), 1);
+        assert!(!preview.catalog().contains("conflict"));
+        drop(preview);
+        assert_eq!(fs::read(temp.join("state.json")).unwrap(), raw);
+        assert!(!temp.join("_drafts").exists());
+        let real = Store::open(&temp).unwrap();
+        assert_eq!(real.index.sessions.len(), 4);
+        drop(real);
+        assert!(temp.join("_drafts/offline/SKILL.md").is_file());
+        assert!(!temp.join("_drafts/conflict").exists());
+        let real = Store::open(&temp).unwrap();
+        assert_eq!(real.index.quarantined_legacy.len(), 3);
+        assert_eq!(
+            real.index.sessions["00000000-0000-4000-8000-000000000003"].offset,
+            99
+        );
+        drop(real);
         fs::remove_dir_all(temp).unwrap();
     }
 }
