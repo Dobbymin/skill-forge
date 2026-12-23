@@ -5,11 +5,12 @@ mod project;
 mod redact;
 #[cfg(unix)]
 mod runner;
+mod state;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -31,7 +32,7 @@ enum Cmd {
     Init,
     /// Distill recent quiet sessions of registered repositories
     Run {
-        /// Print decisions without saving anything (required until Phase 2)
+        /// Print decisions without updating local state
         #[arg(long)]
         dry_run: bool,
         /// Print what would be sent to the model, without calling it
@@ -66,20 +67,14 @@ fn main() -> Result<()> {
             model,
             include_user_context,
             plugin_root,
-        } => {
-            ensure!(
-                dry_run || show_input,
-                "saving drafts is Phase 2, use `run --dry-run`"
-            );
-            run(
-                &home,
-                &claude,
-                show_input,
-                &model,
-                include_user_context,
-                &plugin_root,
-            )
-        }
+        } => run(
+            &home,
+            &claude,
+            (show_input, dry_run),
+            &model,
+            include_user_context,
+            &plugin_root,
+        ),
     }
 }
 
@@ -123,11 +118,13 @@ fn recent_logs(claude: &Path, now: SystemTime) -> Result<Vec<PathBuf>> {
 fn run(
     home: &Path,
     claude: &Path,
-    show_input: bool,
+    mode: (bool, bool),
     model: &str,
     include_user: bool,
     plugins: &[PathBuf],
 ) -> Result<()> {
+    let (show_input, dry_run) = mode;
+    let persist = !show_input && !dry_run;
     known::validate(claude, include_user, plugins)?;
     let projects = project::load(home);
     if projects.is_empty() {
@@ -146,14 +143,40 @@ fn run(
         if done == MAX_SESSIONS {
             break;
         }
+        // Only Claude UUID logs have a durable identity. Ignore unrelated top-level
+        // files before reading them, not as a recurring batch error.
+        if persist && state::session_id(&log).is_none() {
+            continue;
+        }
         let Ok(file) = fs::File::open(&log) else {
             continue;
         };
-        let Some((owner, session)) = project::session(BufReader::new(file), &projects) else {
+        let mut reader = BufReader::new(file);
+        let Some((owner, session)) = project::session(&mut reader, &projects) else {
             continue;
         };
         let Some(root) = project::worktree_root(Path::new(&session.cwd), owner) else {
             continue;
+        };
+        let mut record = if persist {
+            let Some(id) = state::session_id(&log) else {
+                continue;
+            };
+            let Ok(offset) = reader.stream_position() else {
+                failed += 1;
+                continue;
+            };
+            let Ok(store) = state::Store::open(&owner.store) else {
+                failed += 1;
+                println!("ERROR: cannot safely lock or load project state");
+                continue;
+            };
+            if store.completed(id, offset) {
+                continue;
+            }
+            Some((store, id, offset))
+        } else {
+            None
         };
         done += 1;
         let Ok(known) = known::collect(claude, &root, include_user, plugins) else {
@@ -171,22 +194,40 @@ fn run(
             println!("{input}");
             continue;
         }
-        match distill::distill(&prompt, &input, model, home) {
-            Ok(distill::Decision::Skip { reason }) => println!("SKIP: {reason}"),
-            Ok(distill::Decision::Create {
-                name,
-                description,
-                content,
-            }) => {
-                if known.contains(&name) {
-                    println!("SKIP: 같은 이름의 스킬이 이미 있습니다.");
-                    continue;
+        let decision = match distill::distill(&prompt, &input, model, home) {
+            Ok(distill::Decision::Create { ref name, .. }) if known.contains(name) => {
+                distill::Decision::Skip {
+                    reason: "같은 이름의 스킬이 이미 있습니다.".into(),
                 }
-                println!("CREATE: {name}\n{description}\n---\n{content}")
             }
-            Err(e) => {
+            Ok(value) => value,
+            Err(err) => {
                 failed += 1;
-                println!("ERROR: {e:#}");
+                println!("ERROR: {err:#}");
+                continue;
+            }
+        };
+        if let Some((store, id, offset)) = &mut record {
+            let stored = match decision {
+                distill::Decision::Skip { .. } => distill::Decision::Skip {
+                    reason: String::new(),
+                },
+                other => other,
+            };
+            if store.record(id, *offset, stored).is_err() {
+                failed += 1;
+                println!("ERROR: cannot save project state");
+            } else {
+                println!("RECORDED");
+            }
+        } else {
+            match decision {
+                distill::Decision::Skip { reason } => println!("SKIP: {reason}"),
+                distill::Decision::Create {
+                    name,
+                    description,
+                    content,
+                } => println!("CREATE: {name}\n{description}\n---\n{content}"),
             }
         }
     }
