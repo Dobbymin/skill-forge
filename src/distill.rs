@@ -86,7 +86,9 @@ pub fn distill(
     if envelope["is_error"] != false || envelope["subtype"] != "success" {
         bail!("claude returned an unsuccessful result");
     }
-    Ok(parse(&envelope["structured_output"]))
+    let answer = &envelope["structured_output"];
+    ensure!(!answer.is_null(), "claude returned no structured output");
+    Ok(parse(answer))
 }
 
 #[cfg(not(unix))]

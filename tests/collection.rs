@@ -628,6 +628,24 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             assert!(state.contains(&id) && !state.contains("REJECTED"));
         }
         assert_eq!(fs::read_to_string(draft).unwrap(), original);
+
+        // An envelope without an answer is a CLI fault, so that session stays unrecorded.
+        let id = "00000000-0000-4000-8000-000000000099";
+        f.log(
+            &format!("{id}.jsonl"),
+            &[(repo.clone(), "another synthetic correction")],
+            30000,
+        );
+        fs::write(
+            f.root.join("decision"),
+            r#"{"is_error":false,"subtype":"success"}"#,
+        )
+        .unwrap();
+        let before = calls();
+        assert!(!run().status.success() && !run().status.success());
+        assert_eq!(calls(), before + 2);
+        let state = fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(!state.contains(id));
     }
     #[test]
     fn overlapping_saves_call_model_once() {
