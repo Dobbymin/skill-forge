@@ -775,4 +775,79 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             assert!(!other.join(rel).exists());
         }
     }
+    #[test]
+    fn list_and_remove_show_scope_and_require_confirmation() {
+        use std::{io::Write, process::Stdio};
+        let (f, repo, dir) = setup();
+        let n = "fixture-review";
+        let make = |args: &[&str], input: &str| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_skill-forge"))
+                .current_dir(&repo)
+                .args(args)
+                .env("HOME", &f.root)
+                .env("SKILL_FORGE_HOME", f.root.join("forge"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            child.wait_with_output().unwrap()
+        };
+        let reply = |v| {
+            fs::write(
+                f.root.join("decision"),
+                json!({"is_error":false,"subtype":"success","structured_output":v}).to_string(),
+            )
+            .unwrap()
+        };
+        reply(
+            json!({"action":"create","name":n,"description":"review fixture","content":"Apply the synthetic review."}),
+        );
+        assert!(command(&f, &repo, &[]).output().unwrap().status.success());
+        let listed = |args: &[&str]| {
+            let o = make(args, "");
+            assert!(o.status.success());
+            String::from_utf8(o.stdout).unwrap()
+        };
+        assert!(listed(&["list"]).contains("초안 (신규) fixture-review / 근거 1개"));
+        let alt = f.repo("another");
+        f.cli(&alt, &["init"]);
+        assert_eq!(listed(&["list", "--all"]).matches("프로젝트:").count(), 2);
+        let id2 = "00000000-0000-4000-8000-000000000002";
+        f.log(
+            &format!("{id2}.jsonl"),
+            &[(repo.clone(), "a second synthetic correction")],
+            30000,
+        );
+        reply(json!({"action":"reinforce","draft":n}));
+        assert!(command(&f, &repo, &[]).output().unwrap().status.success());
+        assert!(listed(&["list"]).contains("승격 가능 (신규) fixture-review / 근거 2개"));
+        assert!(
+            make(&["promote", n], "approve fixture-review\n")
+                .status
+                .success()
+        );
+        assert!(listed(&["list"]).contains("활성 fixture-review / 근거 2개"));
+        let refused = make(&["remove", n], "no\n");
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8(refused.stdout)
+                .unwrap()
+                .contains(".agents/skills/fixture-review")
+        );
+        assert!(dir.join("skills").join(n).join("SKILL.md").is_file());
+        assert!(
+            make(&["remove", n], "remove fixture-review\n")
+                .status
+                .success()
+        );
+        assert!(listed(&["list"]).contains("항목 없음"));
+        assert!(!make(&["remove", n], "").status.success());
+        for scope in [".claude", ".agents"] {
+            assert!(!alt.join(scope).exists());
+        }
+        assert!(command(&f, &repo, &[]).output().unwrap().status.success());
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "xx");
+    }
 }

@@ -1,9 +1,11 @@
+mod removal;
 use crate::{
     draft::{self, Draft},
     project::{self, Project},
     state::{Index, Store},
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use removal::{Kind, list, remove};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -34,11 +36,7 @@ impl Promotion {
         d
     }
     fn block(&self) -> Vec<u8> {
-        format!(
-            "\n# skill-forge:{}\n/.claude/skills/{}\n/.agents/skills/{}\n# end skill-forge:{}\n",
-            self.name, self.name, self.name, self.name
-        )
-        .into_bytes()
+        ignore_block(&self.name)
     }
     fn new_exclude(&self) -> Option<Vec<u8>> {
         if self.old.is_some() {
@@ -48,6 +46,13 @@ impl Promotion {
         v.extend(self.block());
         Some(v)
     }
+}
+fn ignore_block(n: &str) -> Vec<u8> {
+    format!(
+        "\n# skill-forge:{}\n/.claude/skills/{}\n/.agents/skills/{}\n# end skill-forge:{}\n",
+        n, n, n, n
+    )
+    .into_bytes()
 }
 fn absent(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound
@@ -199,6 +204,22 @@ fn exclude(p: &Project) -> Result<PathBuf> {
     let d = local_dir(&p.git_dir, &["info"], false)?.context("missing git info directory")?;
     Ok(d.join("exclude"))
 }
+fn check_untracked(root: &Path, n: &str) -> Result<()> {
+    let tracked = project::git_at(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--",
+            &format!(".claude/skills/{n}"),
+            &format!(".agents/skills/{n}"),
+        ])
+        .output()?;
+    ensure!(
+        tracked.status.success() && tracked.stdout.is_empty(),
+        "installation path is tracked by Git"
+    );
+    Ok(())
+}
 fn snapshot(p: &Project, root: &Path, store: &Store, n: &str) -> Result<Promotion> {
     ensure!(draft::name(n), "invalid skill name");
     validate_project(p, root)?;
@@ -250,19 +271,7 @@ fn snapshot(p: &Project, root: &Path, store: &Store, n: &str) -> Result<Promotio
             "existing or changed link"
         );
     }
-    let tracked = project::git_at(root)
-        .args([
-            "ls-files",
-            "-z",
-            "--",
-            &format!(".claude/skills/{n}"),
-            &format!(".agents/skills/{n}"),
-        ])
-        .output()?;
-    ensure!(
-        tracked.status.success() && tracked.stdout.is_empty(),
-        "installation path is tracked by Git"
-    );
+    check_untracked(root, n)?;
     let choice = Promotion {
         name: n.into(),
         root: root.into(),
@@ -540,9 +549,18 @@ pub fn current(home: &Path) -> Result<(Project, PathBuf)> {
     let root = project::worktree_root(&cwd, &p).context("no registered worktree")?;
     Ok((p, root))
 }
+fn answer(op: &str, n: &str) -> Result<bool> {
+    let mut line = String::new();
+    std::io::stdin().lock().take(128).read_line(&mut line)?;
+    Ok(line.trim_end() == format!("{op} {n}"))
+}
 pub fn promote(home: &Path, n: &str) -> Result<()> {
     let (p, root) = current(home)?;
     let s = Store::management(&p.store)?;
+    ensure!(
+        is_missing(&s.dir.join("removal.json")),
+        "먼저 미완료 제거를 같은 작업 폴더에서 정리하세요."
+    );
     if recover(&p, &root, &s)? {
         println!("이전 승인 작업의 상태를 정리했습니다.");
     }
@@ -551,14 +569,12 @@ pub fn promote(home: &Path, n: &str) -> Result<()> {
     show(&choice);
     println!("적용하려면 approve {n} 을 그대로 입력하세요.");
     std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().lock().take(128).read_line(&mut line)?;
-    if line.trim_end() != format!("approve {n}") {
+    if !answer("approve", n)? {
         bail!("승인하지 않아 변경하지 않았습니다")
     }
     let mut s = Store::management(&p.store)?;
     ensure!(
-        is_missing(&s.dir.join(JOURNAL)),
+        is_missing(&s.dir.join(JOURNAL)) && is_missing(&s.dir.join("removal.json")),
         "a different management operation is pending"
     );
     install_with(&p, &choice, &mut s, || Ok(()))?;
@@ -764,6 +780,90 @@ mod tests {
         for scope in SCOPES {
             assert!(link_target(&f.root, scope, n).unwrap().is_none());
         }
+    }
+    #[test]
+    fn removal_conflicts_and_storage_failure_leave_user_files_and_receipts_untouched() {
+        use super::removal::{self, Kind};
+        let f = Case::new("remove-safety");
+        let n = "remove-fixture";
+        let mut s = Store::open(&f.p.store).unwrap();
+        f.ready(n, &mut s, 1);
+        let ex = exclude(&f.p).unwrap();
+        let rules = bytes(&ex).unwrap();
+        let ready = snapshot(&f.p, &f.root, &s, n).unwrap();
+        install_with(&f.p, &ready, &mut s, || Ok(())).unwrap();
+        let actual = s.dir.join("skills").join(n);
+        let src = actual.join("SKILL.md");
+        let start = fs::read(&src).unwrap();
+        let extra = actual.join("notes.md");
+        fs::write(&extra, "user-owned").unwrap();
+        assert!(removal::snapshot_remove(&f.p, &f.root, &s, n, None).is_err());
+        assert_eq!(fs::read_to_string(&extra).unwrap(), "user-owned");
+        fs::remove_file(extra).unwrap();
+        let link = f.root.join(".claude/skills").join(n);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&f.tmp, &link).unwrap();
+        assert!(removal::snapshot_remove(&f.p, &f.root, &s, n, None).is_err());
+        assert_eq!(fs::read_link(&link).unwrap(), f.tmp);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&actual, &link).unwrap();
+        let choice = removal::snapshot_remove(&f.p, &f.root, &s, n, Some(Kind::Active)).unwrap();
+        assert!(
+            removal::uninstall_with(&f.p, &mut s, &choice, || anyhow::bail!("synthetic failure"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&src).unwrap(), start);
+        assert!(s.index.active.contains_key(n));
+        for scope in SCOPES {
+            assert_eq!(
+                link_target(&f.root, scope, n).unwrap(),
+                Some(actual.clone())
+            );
+        }
+        removal::uninstall_with(&f.p, &mut s, &choice, || Ok(())).unwrap();
+        for scope in SCOPES {
+            assert_eq!(link_target(&f.root, scope, n).unwrap(), None);
+        }
+        assert_eq!(bytes(&ex).unwrap(), rules);
+        assert!(!src.exists());
+        assert!(s.index.active.is_empty() && s.index.installed.is_empty());
+        assert!(removal::snapshot_remove(&f.p, &f.root, &s, n, None).is_err());
+    }
+    #[test]
+    fn removal_reopens_pending_journal_and_does_not_resurrect_another_skill() {
+        use super::removal::{self, Kind};
+        let f = Case::new("remove-crash");
+        let n = "pending";
+        let mut s = Store::open(&f.p.store).unwrap();
+        f.ready(n, &mut s, 1);
+        f.ready("untouched", &mut s, 10);
+        let c = removal::snapshot_remove(&f.p, &f.root, &s, n, Some(Kind::Draft)).unwrap();
+        let neighbor = s.index.drafts["untouched"].clone();
+        change_file(
+            &s.dir.join("removal.json"),
+            None,
+            Some(&serde_json::to_vec(&c).unwrap()),
+        )
+        .unwrap();
+        skill(
+            &s.dir,
+            "_drafts",
+            n,
+            Some(s.index.drafts[n].markdown(n).as_bytes()),
+            None,
+        )
+        .unwrap();
+        drop(s);
+        assert!(Store::open(&f.p.store).is_err());
+        let mut s = Store::management(&f.p.store).unwrap();
+        assert!(removal::undo(&f.p, &f.root, &s).unwrap());
+        assert_eq!(
+            unique_skill(&s.dir, "_drafts", n).unwrap(),
+            Some(s.index.drafts[n].markdown(n).into_bytes())
+        );
+        removal::uninstall_with(&f.p, &mut s, &c, || Ok(())).unwrap();
+        assert_eq!(s.index.drafts["untouched"], neighbor);
+        assert!(removal::uninstall_with(&f.p, &mut s, &c, || Ok(())).is_err());
     }
     #[test]
     fn patch_uses_reviewed_base_and_preserves_active_on_failed_commit() {

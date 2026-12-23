@@ -204,7 +204,7 @@ impl Store {
         lock.lock()?;
         ensure!(
             management
-                || matches!(fs::symlink_metadata(dir.join("promotion.json")),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                || ["promotion.json","removal.json"].into_iter().all(|name|matches!(fs::symlink_metadata(dir.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound)),
             "finish the pending management operation in its worktree"
         );
         let index: Index = read(&dir.join("state.json"))?.unwrap_or_default();
