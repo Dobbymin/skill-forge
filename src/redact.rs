@@ -76,3 +76,21 @@ mod variations {
         assert_eq!(super::redact(&safe), safe);
     }
 }
+
+#[cfg(test)]
+mod folded_credentials {
+    #[test]
+    fn multiline_and_basic_headers_are_masked_before_and_after_distillation() {
+        for text in [
+            "password:\n  temporary-sensitive-value",
+            "API_KEY\r\n =\r\n 'temporary-sensitive-value'",
+            "Authorization: Bearer\n temporary-sensitive-value",
+            "Authorization: Basic temporary-sensitive-value",
+        ] {
+            let out = super::redact(text);
+            assert!(!out.contains("temporary-sensitive-value"));
+            assert_eq!(out, super::redact(&out));
+        }
+        assert_eq!(super::redact("bearer of good news"), "bearer of good news");
+    }
+}
