@@ -354,6 +354,9 @@ fn commit(store: &mut Store, c: &Promotion) -> Result<()> {
             && next.active.get(&c.name) == c.old.as_ref(),
         "catalog changed"
     );
+    if let Some(old) = &c.old {
+        crate::state::file(&mut next.replaced, &c.name, old.clone());
+    }
     next.active.insert(c.name.clone(), c.approved());
     next.installed.insert(c.name.clone(), c.root.clone());
     store.publish_managed(next)
@@ -902,8 +905,9 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&file).unwrap(), original);
-        assert!(s.index.drafts.contains_key(n));
+        assert!(s.index.drafts.contains_key(n) && s.index.replaced.is_empty());
         install_with(&f.p, &two, &mut s, || Ok(())).unwrap();
+        assert_eq!(s.index.replaced[n].markdown(n).as_bytes(), original);
         assert!(
             fs::read_to_string(file)
                 .unwrap()

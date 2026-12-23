@@ -201,13 +201,7 @@ pub(super) fn withdraw(
     let result = (|| -> Result<()> {
         let mut next = s.index.clone();
         if keep {
-            let mut key = n.clone();
-            let mut i = 1;
-            while next.retired.contains_key(&key) {
-                i += 1;
-                key = format!("{n}~{i}");
-            }
-            next.retired.insert(key, c.item.clone());
+            crate::state::file(&mut next.retired, n, c.item.clone());
         }
         match c.kind {
             Kind::Draft => {
@@ -332,7 +326,11 @@ pub fn list(home: &Path, all: bool) -> Result<()> {
             continue;
         };
         println!("  활성 {}/{}", s.index.active.len(), LIMIT);
-        if s.index.active.is_empty() && s.index.drafts.is_empty() && s.index.retired.is_empty() {
+        if s.index.active.is_empty()
+            && s.index.drafts.is_empty()
+            && s.index.retired.is_empty()
+            && s.index.replaced.is_empty()
+        {
             println!("  항목 없음");
         }
         for (n, d) in &s.index.drafts {
@@ -357,6 +355,9 @@ pub fn list(home: &Path, all: bool) -> Result<()> {
         }
         for n in s.index.retired.keys() {
             println!("  보관 {n}");
+        }
+        for n in s.index.replaced.keys() {
+            println!("  이전 버전 {n}");
         }
     }
     ensure!(failures == 0, "일부 프로젝트 목록을 읽지 못했습니다.");

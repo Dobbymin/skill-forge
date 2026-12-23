@@ -96,8 +96,11 @@ impl Fixture {
     }
     /// Adds a change to the active skill, backed by two more sessions.
     fn patch(&self, content: &str) {
+        self.patch_from(content, 3);
+    }
+    fn patch_from(&self, content: &str, first: u8) {
         let mut state = self.state();
-        let ids = [3, 4].map(|i| format!("00000000-0000-4000-8000-{i:012}"));
+        let ids = [first, first + 1].map(|i| format!("00000000-0000-4000-8000-{i:012}"));
         for id in &ids {
             state["sessions"][id] =
                 json!({"offset":1,"decision":{"action":"reinforce","draft":"check-first"}});
@@ -363,10 +366,15 @@ fn approved_change_replaces_the_active_text() {
     let f = Fixture::installed("patch", 0);
     f.patch("better steps");
     assert!(f.auto().0 && f.linked("check-first"));
-    assert_eq!(
-        f.state()["active"]["check-first"]["content"],
-        "better steps"
-    );
+    f.patch_from("best steps", 5);
+    assert!(f.auto().0 && f.linked("check-first"));
+    let state = f.state();
+    assert_eq!(state["active"]["check-first"]["content"], "best steps");
+    let replaced = &state["replaced"];
+    assert_eq!(replaced["check-first"]["content"], "fixture steps");
+    assert_eq!(replaced["check-first~2"]["content"], "better steps");
+    let list = String::from_utf8(f.cli(&["list"]).stdout).unwrap();
+    assert!(list.contains("이전 버전 check-first~2"));
 }
 
 #[test]
