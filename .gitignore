@@ -1,0 +1,7 @@
+/target/
+.env
+.env.*
+*.jsonl
+.skill-forge/
+.claude/
+.DS_Store
