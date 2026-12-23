@@ -635,6 +635,21 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         }
         assert_eq!(fs::read_to_string(&draft).unwrap(), original);
 
+        // Sharing one skills folder through a link is not a collision by itself.
+        let id = "00000000-0000-4000-8000-000000000097";
+        f.log(
+            &format!("{id}.jsonl"),
+            &[(repo.clone(), "another synthetic correction")],
+            30000,
+        );
+        fs::create_dir_all(repo.join(".agents/skills")).unwrap();
+        fs::create_dir(repo.join(".claude")).unwrap();
+        std::os::unix::fs::symlink("../.agents/skills", repo.join(".claude/skills")).unwrap();
+        reply(json!({"action":"reinforce","draft":"taken"}));
+        assert!(run().status.success(), "linked folder lost evidence");
+        let original = fs::read_to_string(&draft).unwrap();
+        assert!(original.contains(id));
+
         // A skill the user added under the draft's name is a settled conflict, not a retry.
         let id = "00000000-0000-4000-8000-000000000098";
         f.log(
@@ -642,7 +657,7 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             &[(repo.clone(), "another synthetic correction")],
             30000,
         );
-        fs::create_dir_all(repo.join(".agents/skills/taken")).unwrap();
+        fs::create_dir(repo.join(".agents/skills/taken")).unwrap();
         reply(json!({"action":"reinforce","draft":"taken"}));
         let before = calls();
         assert!(!run().status.success());
@@ -890,12 +905,12 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
         assert!(!run());
         assert!(!state().contains(id3));
         fs::set_permissions(&managed, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::write(&managed, "edited by the user").unwrap();
+        fs::write(&managed, b"edited in a legacy encoding \xff").unwrap();
         assert!(!run());
         assert!(run(), "patch for an edited skill was sent again");
         assert_eq!(calls(), before + 2);
         assert!(state().contains(id3) && !state().contains("REJECTED"));
-        assert_eq!(fs::read_to_string(managed).unwrap(), "edited by the user");
+        assert!(fs::read(managed).unwrap().ends_with(b"\xff"));
     }
     #[test]
     fn v1_synthetic_lifecycle() {

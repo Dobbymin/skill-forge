@@ -279,7 +279,12 @@ fn run(
         let decision = match checked {
             Ok(decision) => decision,
             // Failing to read local files says nothing about the answer, so try again later.
-            Err(err) if err.is::<std::io::Error>() => {
+            // InvalidData is different: the file was read, and the user's edit is not UTF-8.
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() != std::io::ErrorKind::InvalidData) =>
+            {
                 failed += 1;
                 println!("ERROR: cannot check local skills: {err:#}");
                 continue;
@@ -345,21 +350,11 @@ fn run(
 }
 
 fn local_skill_path_occupied(root: &Path, name: &str) -> std::io::Result<bool> {
-    use std::io::ErrorKind::NotFound;
-    'scopes: for scope in [".claude", ".agents"] {
-        let mut path = root.to_path_buf();
-        for part in [scope, "skills"] {
-            path.push(part);
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => (),
-                Ok(_) => return Ok(true),
-                Err(err) if err.kind() == NotFound => continue 'scopes,
-                Err(err) => return Err(err),
-            }
-        }
-        match fs::symlink_metadata(path.join(name)) {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    for scope in [".claude", ".agents"] {
+        match fs::symlink_metadata(root.join(scope).join("skills").join(name)) {
             Ok(_) => return Ok(true),
-            Err(err) if err.kind() == NotFound => (),
+            Err(err) if matches!(err.kind(), NotFound | NotADirectory) => (),
             Err(err) => return Err(err),
         }
     }
