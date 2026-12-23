@@ -96,6 +96,9 @@ fn flush_dir(p: &Path) -> Result<()> {
 }
 // Stage bytes privately. A new target is published without replacing an existing entry.
 fn change_file(p: &Path, old: Option<&[u8]>, new: Option<&[u8]>) -> Result<()> {
+    stage_file(p, old, new, p.parent().context("missing parent")?)
+}
+fn stage_file(p: &Path, old: Option<&[u8]>, new: Option<&[u8]>, stage: &Path) -> Result<()> {
     ensure!(bytes(p)?.as_deref() == old, "file changed since approval");
     if old == new {
         return Ok(());
@@ -109,7 +112,7 @@ fn change_file(p: &Path, old: Option<&[u8]>, new: Option<&[u8]>) -> Result<()> {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let tmp = parent.join(format!(".skill-forge-{}-{id}", std::process::id()));
+        let tmp = stage.join(format!(".skill-forge-{}-{id}", std::process::id()));
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = OpenOptions::new()
             .mode(0o600)
@@ -162,7 +165,8 @@ fn skill(store: &Path, area: &str, n: &str, old: Option<&[u8]>, new: Option<&[u8
         ensure!(old.is_none(), "missing managed directory");
         return Ok(());
     };
-    change_file(&dir.join("SKILL.md"), old, new)?;
+    // Stage outside the managed skill directory: an interrupted temporary must not prevent rollback.
+    stage_file(&dir.join("SKILL.md"), old, new, store)?;
     if new.is_none() {
         fs::remove_dir(&dir)?;
         flush_dir(dir.parent().context("missing parent")?)?;
@@ -445,6 +449,27 @@ fn install_with(
     let result = (|| -> Result<()> {
         let n = &c.name;
         let target = s.dir.join("skills").join(n);
+        change_file(
+            &exclude(p)?,
+            c.exclude.as_deref(),
+            c.new_exclude().as_deref(),
+        )?;
+        // Make the ignore policy effective before publishing even the first private link.
+        for scope in SCOPES {
+            let ignored = project::git_at(root)
+                .args([
+                    "check-ignore",
+                    "--no-index",
+                    "-q",
+                    "--",
+                    &format!("{scope}/skills/{n}"),
+                ])
+                .output()?;
+            ensure!(
+                ignored.status.success(),
+                "Git would expose a private link; installation cancelled"
+            );
+        }
         if c.old.is_none() {
             for scope in SCOPES {
                 let d =
@@ -453,11 +478,22 @@ fn install_with(
                 flush_dir(&d)?;
             }
         }
-        change_file(
-            &exclude(p)?,
-            c.exclude.as_deref(),
-            c.new_exclude().as_deref(),
-        )?;
+        let effective = project::git_at(root)
+            .args([
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                &format!(".claude/skills/{n}"),
+                &format!(".agents/skills/{n}"),
+            ])
+            .output()?;
+        ensure!(
+            effective.status.success() && effective.stdout.is_empty(),
+            "Git can still see a managed link; installation cancelled"
+        );
         let old = c.old.as_ref().map(|d| d.markdown(n));
         let next = c.approved().markdown(n);
         skill(
@@ -657,6 +693,23 @@ mod tests {
         }
         assert!(snapshot(&f.p, &f.root, &s, n).is_err());
         assert_eq!(s.index.active.len(), 10);
+    }
+    #[test]
+    fn a_worktree_ignore_override_cannot_publish_a_private_link() {
+        let f = Case::new("ignore");
+        let n = "local-only";
+        let mut s = Store::open(&f.p.store).unwrap();
+        f.ready(n, &mut s, 1);
+        let ex = exclude(&f.p).unwrap();
+        let previous = bytes(&ex).unwrap();
+        fs::write(f.root.join(".gitignore"), "!/.claude/skills/local-only\n").unwrap();
+        let c = snapshot(&f.p, &f.root, &s, n).unwrap();
+        assert!(install_with(&f.p, &c, &mut s, || Ok(())).is_err());
+        assert!(s.index.active.is_empty() && !s.dir.join(JOURNAL).exists());
+        assert_eq!(bytes(&ex).unwrap(), previous);
+        for scope in SCOPES {
+            assert!(link_target(&f.root, scope, n).unwrap().is_none());
+        }
     }
     #[test]
     fn patch_uses_reviewed_base_and_preserves_active_on_failed_commit() {
