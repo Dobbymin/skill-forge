@@ -33,6 +33,19 @@ struct Cli {
 enum Cmd {
     /// Register the current git repository for collection
     Init,
+    /// Show this project's skills, or all registered projects
+    #[cfg(unix)]
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Remove an explicitly selected managed draft or installation
+    #[cfg(unix)]
+    Remove {
+        name: String,
+        #[arg(long, value_enum)]
+        kind: Option<manage::Kind>,
+    },
     /// Review and approve a project-specific skill
     #[cfg(unix)]
     Promote { name: String },
@@ -69,6 +82,10 @@ fn main() -> Result<()> {
         Cmd::Init => init(&home),
         #[cfg(unix)]
         Cmd::Promote { name } => manage::promote(&home, &name),
+        #[cfg(unix)]
+        Cmd::List { all } => manage::list(&home, all),
+        #[cfg(unix)]
+        Cmd::Remove { name, kind } => manage::remove(&home, &name, kind),
         Cmd::Run {
             dry_run,
             show_input,

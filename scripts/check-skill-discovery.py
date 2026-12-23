@@ -111,5 +111,10 @@ def main():
             r=(None,None) if not exes[key] else (fn(exes[key],env,repo),fn(exes[key],env,other))
             print(f"{key}: registered={r[0]} unregistered={r[1]}",flush=True)
             passed = passed and r == (True, False)
+        command([str(BIN),"remove",NAME],env,repo,input=f"remove {NAME}\n",check=True)
+        for key,fn in [("codex",codex_list),("claude",claude_list)]:
+            after=None if not exes[key] else fn(exes[key],env,repo)
+            print(f"{key}: after_removal={after}",flush=True)
+            passed = passed and after is False
         if not passed:raise SystemExit(1)
 if __name__=="__main__":main()
