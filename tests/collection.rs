@@ -620,14 +620,34 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
                 30000,
             );
             reply(bad);
+            let saved = fs::read(dir.join("state.json")).unwrap();
+            let preview = command(&f, &repo, &["--dry-run"]).output().unwrap();
+            assert!(!preview.status.success());
+            assert_eq!(fs::read(dir.join("state.json")).unwrap(), saved);
             let before = calls();
-            assert!(!run().status.success(), "rejection {i} must be reported");
+            let rejected = run();
+            assert!(!rejected.status.success(), "rejection {i} must be reported");
+            assert!(!String::from_utf8_lossy(&rejected.stdout).contains("x@example.invalid"));
             assert!(run().status.success(), "rejection {i} must not repeat");
             assert_eq!(calls(), before + 1, "rejection {i} was sent again");
             let state = fs::read_to_string(dir.join("state.json")).unwrap();
             assert!(state.contains(&id) && !state.contains("REJECTED"));
         }
         assert_eq!(fs::read_to_string(draft).unwrap(), original);
+
+        // A grown session that already counts as evidence must still report a refusal.
+        f.log(
+            &format!("{ID}.jsonl"),
+            &[
+                (repo.clone(), "fixture input, never persisted"),
+                (repo.clone(), "next turn"),
+            ],
+            30000,
+        );
+        let before = calls();
+        assert!(!run().status.success(), "counted session hid a refusal");
+        assert!(run().status.success());
+        assert_eq!(calls(), before + 1);
 
         // An envelope without an answer is a CLI fault, so that session stays unrecorded.
         let id = "00000000-0000-4000-8000-000000000099";

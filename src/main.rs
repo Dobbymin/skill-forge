@@ -254,13 +254,16 @@ fn run(
             }
             other => other,
         };
-        let answer = if id.is_some_and(|s| store.already_counted(s)) {
-            Ok(distill::Decision::Skip {
-                reason: "이미 근거로 센 세션입니다.".into(),
-            })
-        } else {
-            answer
-        };
+        let counted = id.is_some_and(|s| store.already_counted(s));
+        let answer = answer.map(|decision| {
+            if counted {
+                distill::Decision::Skip {
+                    reason: "이미 근거로 센 세션입니다.".into(),
+                }
+            } else {
+                decision
+            }
+        });
         let checked = answer.and_then(|decision| {
             draft::apply(
                 &mut store.index.drafts.clone(),
