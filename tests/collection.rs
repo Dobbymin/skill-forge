@@ -1,0 +1,190 @@
+use serde_json::json;
+use std::fs::{self, FileTimes};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+struct Fixture {
+    root: PathBuf,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "forge-fixture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        fs::create_dir_all(root.join("claude/projects/bucket")).unwrap();
+        Self { root }
+    }
+    fn repo(&self, name: &str) -> PathBuf {
+        let p = self.root.join(name);
+        fs::create_dir_all(&p).unwrap();
+        self.git(&p, &["init", "-q"]);
+        self.git(
+            &p,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+        );
+        p
+    }
+    fn git(&self, p: &Path, args: &[&str]) {
+        let result = Command::new("git")
+            .args(args)
+            .current_dir(p)
+            .env("HOME", &self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "fixture Git operation failed");
+    }
+    fn cli(&self, p: &Path, args: &[&str]) -> Output {
+        let result = Command::new(env!("CARGO_BIN_EXE_skill-forge"))
+            .current_dir(p)
+            .args(args)
+            .env("HOME", &self.root)
+            .env("SKILL_FORGE_HOME", self.root.join("forge"))
+            .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "command failed: {:?}",
+            result.status
+        );
+        result
+    }
+    fn log(&self, file: &str, turns: &[(PathBuf, &str)], age: u64) {
+        let p = self.root.join("claude/projects/bucket").join(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let data = turns
+            .iter()
+            .map(|(cwd, text)| {
+                json!({"type":"user","turnOrigin":"human","cwd":cwd,"message":{"content":text}})
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&p, data).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(age)))
+            .unwrap();
+    }
+    fn show(&self) -> String {
+        String::from_utf8(self.cli(&self.root, &["run", "--show-input"]).stdout).unwrap()
+    }
+}
+#[test]
+fn registered_identity_worktrees_collisions_and_missing_paths() {
+    let f = Fixture::new();
+    let a = f.repo("same-name");
+    let b = f.repo("same_name");
+    let outsider = f.repo("same-name2");
+    let wt = f.root.join("linked");
+    f.git(
+        &a,
+        &["worktree", "add", "--detach", wt.to_str().unwrap(), "HEAD"],
+    );
+    f.cli(&a, &["init"]);
+    f.cli(&wt, &["init"]);
+    assert_eq!(
+        fs::read_dir(f.root.join("forge/projects")).unwrap().count(),
+        1
+    );
+    f.log("in.jsonl", &[(wt.clone(), "OK_WORKTREE")], 25000);
+    f.log("collision.jsonl", &[(b.clone(), "COLLISION")], 25000);
+    f.log(
+        "outside.jsonl",
+        &[(outsider.clone(), "WRONG_OUTSIDE")],
+        25000,
+    );
+    f.log(
+        "mixed.jsonl",
+        &[(a.clone(), "WRONG_MIXED_A"), (outsider, "WRONG_MIXED_B")],
+        25000,
+    );
+    f.log(
+        "gone.jsonl",
+        &[(a.join("missing-child"), "WRONG_MISSING")],
+        25000,
+    );
+    let out = f.show();
+    assert!(out.contains("OK_WORKTREE"));
+    assert!(!out.contains("WRONG"));
+    assert!(!out.contains("COLLISION"));
+    f.cli(&b, &["init"]);
+    assert_eq!(
+        fs::read_dir(f.root.join("forge/projects")).unwrap().count(),
+        2
+    );
+    assert!(f.show().contains("COLLISION"));
+    f.git(&a, &["worktree", "remove", wt.to_str().unwrap()]);
+    assert!(!f.show().contains("OK_WORKTREE"));
+}
+#[test]
+fn filters_before_the_limit_and_keeps_newest_top_level_sessions() {
+    let f = Fixture::new();
+    let repo = f.repo("one");
+    let unrelated = f.repo("two");
+    f.cli(&repo, &["init"]);
+    for i in 0..12 {
+        f.log(
+            &format!("{i}.jsonl"),
+            &[(repo.clone(), &format!("FIXTURE-{i:02}"))],
+            30000 + i * 10,
+        );
+    }
+    f.log(
+        "young.jsonl",
+        &[(repo.clone(), "WRONG_YOUNG")],
+        6 * 3600 - 7,
+    );
+    f.log(
+        "old.jsonl",
+        &[(repo.clone(), "WRONG_OLD")],
+        7 * 24 * 3600 + 7,
+    );
+    f.log(
+        "nested/agent/side.jsonl",
+        &[(repo.clone(), "WRONG_NESTED")],
+        22000,
+    );
+    f.log("outside.jsonl", &[(unrelated, "WRONG_OUTSIDE")], 22000);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        f.log("other/deeper.jsonl", &[(repo, "WRONG_LINK")], 22000);
+        let d = f.root.join("claude/projects/bucket");
+        symlink(d.join("other/deeper.jsonl"), d.join("link.jsonl")).unwrap();
+        symlink(d.join("other"), f.root.join("claude/projects/dirlink")).unwrap();
+    }
+    let out = f.show();
+    for i in 0..10 {
+        assert!(out.contains(&format!("FIXTURE-{i:02}")));
+    }
+    assert!(out.find("FIXTURE-00").unwrap() < out.find("FIXTURE-09").unwrap());
+    assert!(!out.contains("FIXTURE-10") && !out.contains("FIXTURE-11") && !out.contains("WRONG"));
+    assert!(out.contains("10 session(s), 0 error(s)"));
+}

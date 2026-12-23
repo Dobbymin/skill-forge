@@ -1,12 +1,13 @@
 mod distill;
 mod extract;
+mod project;
 mod redact;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 const DEFAULT_PROMPT: &str = include_str!("../prompts/distill.md");
@@ -38,10 +39,6 @@ enum Cmd {
     },
 }
 
-struct Project {
-    git_dir: PathBuf,
-}
-
 fn main() -> Result<()> {
     let user_home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     let env_or = |key: &str, default: &str| {
@@ -68,62 +65,19 @@ fn main() -> Result<()> {
     }
 }
 
-/// The shared `.git` directory, so every worktree of a repository is one project.
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end()))
-}
-
 fn init(home: &Path) -> Result<()> {
-    let git_dir = git_common_dir(Path::new(".")).context("not inside a git repository")?;
-    let git_dir = git_dir.to_str().context("repository path is not UTF-8")?;
-    let key: String = git_dir
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect();
-
-    let project = home.join("projects").join(key);
-    fs::create_dir_all(&project)?;
-    fs::write(project.join("git-dir"), git_dir)?;
-
+    let git_dir = project::register(home, Path::new("."))?;
     let prompt = home.join("prompts/distill.md");
     if !prompt.exists() {
         fs::create_dir_all(home.join("prompts"))?;
         fs::write(&prompt, DEFAULT_PROMPT)?;
     }
-    println!("registered {git_dir}\nprompt: {}", prompt.display());
+    println!(
+        "registered {}\nprompt: {}",
+        git_dir.display(),
+        prompt.display()
+    );
     Ok(())
-}
-
-fn projects(home: &Path) -> Vec<Project> {
-    let Ok(entries) = fs::read_dir(home.join("projects")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| fs::read_to_string(e.path().join("git-dir")).ok())
-        .map(|s| Project {
-            git_dir: PathBuf::from(s),
-        })
-        .collect()
-}
-
-fn belongs_to(cwd: &Path, project: &Project) -> bool {
-    if cwd.is_dir() {
-        return git_common_dir(cwd).as_ref() == Some(&project.git_dir);
-    }
-    // A removed worktree can only be matched by its path.
-    project
-        .git_dir
-        .parent()
-        .is_some_and(|root| cwd.starts_with(root))
 }
 
 /// Top-level session logs only (subagent logs sit deeper), newest first.
@@ -132,8 +86,10 @@ fn recent_logs(claude: &Path, now: SystemTime) -> Result<Vec<PathBuf>> {
     let mut logs: Vec<(SystemTime, PathBuf)> = fs::read_dir(&dir)
         .with_context(|| format!("cannot read {}", dir.display()))?
         .flatten()
+        .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|d| fs::read_dir(d.path()).ok())
         .flat_map(|files| files.flatten())
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
         .map(|f| f.path())
         .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
         .filter_map(|p| {
@@ -142,7 +98,7 @@ fn recent_logs(claude: &Path, now: SystemTime) -> Result<Vec<PathBuf>> {
             (QUIET..=WINDOW).contains(&age).then_some((modified, p))
         })
         .collect();
-    logs.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    logs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     Ok(logs.into_iter().map(|(_, p)| p).collect())
 }
 
@@ -184,7 +140,7 @@ fn known(claude: &Path, root: &Path) -> String {
 }
 
 fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> {
-    let projects = projects(home);
+    let projects = project::load(home);
     if projects.is_empty() {
         bail!("no registered repository, run `skill-forge init` inside one");
     }
@@ -198,24 +154,19 @@ fn run(home: &Path, claude: &Path, show_input: bool, model: &str) -> Result<()> 
         if done == MAX_SESSIONS {
             break;
         }
-        let Some(session) = fs::read_to_string(&log)
-            .ok()
-            .and_then(|s| extract::extract(&s))
-        else {
+        let Ok(file) = fs::File::open(&log) else {
             continue;
         };
-        let Some(project) = projects
-            .iter()
-            .find(|p| belongs_to(Path::new(&session.cwd), p))
-        else {
+        let Some((owner, session)) = project::session(BufReader::new(file), &projects) else {
+            continue;
+        };
+        let Some(root) = project::worktree_root(Path::new(&session.cwd), owner) else {
             continue;
         };
         done += 1;
-
-        let root = project.git_dir.parent().unwrap_or(&project.git_dir);
         let input = format!(
             "{}\n## Session transcript\n{}",
-            known(claude, root),
+            known(claude, &root),
             session.transcript
         );
         let id = log
