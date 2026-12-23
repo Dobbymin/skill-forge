@@ -488,6 +488,7 @@ set -eu
 cat >/dev/null
 printf x >> "$HOME/calls"
 if test -e "$HOME/fail"; then exit 7; fi
+if test -f "$HOME/decision"; then cat "$HOME/decision"; exit; fi
 if test -e "$HOME/break-save"; then for dir in "$HOME"/forge/projects/repo-*; do mkdir "$dir/state.json"; done; fi
 if test -e "$HOME/hold"; then touch "$HOME/entered"; while test -e "$HOME/hold"; do sleep 0.05; done; fi
 printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"action":"skip","reason":"fixture reason, never persisted"}}'
@@ -643,5 +644,67 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
                 .join("state.json")
                 .exists())
         );
+    }
+
+    #[test]
+    fn drafts_use_distinct_sessions_and_never_activate_skills() {
+        let (f, repo, dir) = setup();
+        let reply = f.root.join("decision");
+        let set = |d: serde_json::Value| {
+            fs::write(
+                &reply,
+                json!({"is_error":false,"subtype":"success","structured_output":d}).to_string(),
+            )
+            .unwrap()
+        };
+        set(
+            json!({"action":"create","name":"offline-fixture","description":"offline check","content":"FIXTURE_BODY_MUST_NOT_BE_PROMPT_METADATA"}),
+        );
+        let first = command(&f, &repo, &[]).output().unwrap();
+        assert!(first.status.success());
+        let p = dir.join("_drafts/offline-fixture/SKILL.md");
+        let old = fs::read_to_string(&p).unwrap();
+        assert!(old.contains(ID));
+        assert!(!old.contains("fixture input"));
+        let preview = f.show();
+        assert!(
+            preview.contains("offline-fixture: offline check")
+                && !preview.contains("FIXTURE_BODY")
+                && !preview.contains(ID)
+        );
+        let id2 = "00000000-0000-4000-8000-000000000002";
+        f.log(
+            &format!("{id2}.jsonl"),
+            &[(repo.clone(), "a different synthetic correction")],
+            30000,
+        );
+        set(json!({"action":"reinforce","draft":"offline-fixture"}));
+        let o = command(&f, &repo, &[]).output().unwrap();
+        assert!(o.status.success());
+        assert!(
+            String::from_utf8(o.stdout)
+                .unwrap()
+                .contains("READY_FOR_REVIEW: 2")
+        );
+        let new = fs::read_to_string(&p).unwrap();
+        assert!(new.contains(id2) && new.matches(ID).count() == 1);
+        for active in [
+            repo.join(".claude/skills"),
+            repo.join(".agents/skills"),
+            dir.join("skills"),
+        ] {
+            assert!(!active.exists());
+        }
+        let id3 = "00000000-0000-4000-8000-000000000003";
+        f.log(
+            &format!("{id3}.jsonl"),
+            &[(repo.clone(), "an unsafe target test")],
+            30000,
+        );
+        set(
+            json!({"action":"patch","target_skill":"offline-fixture","diff_summary":"wrong target","updated_content":"changed"}),
+        );
+        assert!(!command(&f, &repo, &[]).output().unwrap().status.success());
+        assert_eq!(fs::read_to_string(&p).unwrap(), new);
     }
 }
