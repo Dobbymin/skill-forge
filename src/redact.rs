@@ -10,7 +10,7 @@ static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         (r"(?i)(\bauthorization\s*:\s*(?:basic|bearer)\s+)[A-Za-z0-9._~+/=-]+", "${1}[TOKEN]"),
         (r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer [TOKEN]"),
         (r"(://)[^/\s:@]+:[^/\s@]+@", "${1}[CREDENTIALS]@"),
-        (r#"(?is)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[a-z0-9_]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\z)|'[^']*(?:'|\z)|[^\s"',;\[\]{}]+)"#, "${1}[SECRET]"),
+        (r#"(?is)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[a-z0-9_]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*(?:"|\z)|'[^']*(?:'|\z)|\\.|[^\s"'\\]+)+"#, "${1}\"[SECRET]\""),
         (r"(?:/Users/|/home/)[^/\s]+", "~"),
         (r"(?i)[a-z]:\\users\\[^\\\s]+", "~"),
         (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[EMAIL]"),
