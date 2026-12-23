@@ -66,8 +66,18 @@ pub(super) fn snapshot_remove(
     k: Option<Kind>,
 ) -> Result<Choice> {
     ensure!(draft::name(n), "invalid skill name");
-    validate_project(p, root)?;
     let kind = selected(&s.index, n, k)?;
+    snapshot_kind(p, root, s, n, kind)
+}
+/// Every condition for removing this item, except that a pending change must go first.
+pub(super) fn snapshot_kind(
+    p: &Project,
+    root: &Path,
+    s: &Store,
+    n: &str,
+    kind: Kind,
+) -> Result<Choice> {
+    validate_project(p, root)?;
     let (item, ignore) = match kind {
         Kind::Draft => (&s.index.drafts[n], None),
         Kind::Active => {

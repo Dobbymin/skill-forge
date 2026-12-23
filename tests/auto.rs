@@ -471,7 +471,7 @@ fn moved_worktree_keeps_its_links_and_is_cleaned_on_retirement() {
 }
 
 #[test]
-fn no_recent_logs_and_broken_links_retire_nothing() {
+fn retirement_needs_recent_logs_and_moves_a_pending_change_only_with_its_skill() {
     let f = Fixture::installed("quiet", 15);
     assert!(f.auto().0 && f.linked("check-first"));
     f.patch("better steps");
@@ -485,9 +485,23 @@ fn no_recent_logs_and_broken_links_retire_nothing() {
         "better steps",
         &[id.as_str().unwrap().into()],
     );
-    fs::remove_file(f.repo.join(".claude/skills/check-first")).unwrap();
     f.busy();
-    assert!(!f.auto().0);
-    let state = f.state();
-    assert!(state["drafts"]["check-first"].is_object() && state["retired"].is_null());
+    let kept = || {
+        assert!(!f.auto().0);
+        let state = f.state();
+        assert!(state["drafts"]["check-first"].is_object() && state["retired"].is_null());
+    };
+    let extra = f.store.join("skills/check-first/reference.md");
+    fs::write(&extra, "user file").unwrap();
+    kept();
+    fs::remove_file(&extra).unwrap();
+    let link = f.repo.join(".claude/skills/check-first");
+    let target = fs::read_link(&link).unwrap();
+    fs::remove_file(&link).unwrap();
+    kept();
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    assert!(f.auto().0 && !f.linked("check-first"));
+    let retired = &f.state()["retired"];
+    assert_eq!(retired["check-first"]["content"], "better steps");
+    assert_eq!(retired["check-first~2"]["content"], "fixture steps");
 }

@@ -1,7 +1,7 @@
 //! Unattended promotion and retirement for one registered project.
 use super::*;
 use crate::{cancel, distill, extract, known};
-use removal::{REMOVE, snapshot_remove, undo, withdraw};
+use removal::{REMOVE, snapshot_kind, snapshot_remove, undo, withdraw};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -64,7 +64,7 @@ fn rehome(p: &Project, main: &Path, s: &mut Store, n: &str) -> Result<()> {
     for field in std::str::from_utf8(&listed.stdout)?.split('\0') {
         if let Some(path) = field.strip_prefix("worktree ")
             && let Ok(path) = fs::canonicalize(path)
-            && link_target(&path, SCOPES[0], n)?.as_ref() == Some(&target)
+            && link_target(&path, SCOPES[0], n).is_ok_and(|found| found.as_ref() == Some(&target))
         {
             home = path;
         }
@@ -130,18 +130,12 @@ pub fn apply(home: &Path, claude: &Path, dir: &Path, model: &str) -> Result<()> 
                 cancel::check()?;
                 let root = s.index.installed.get(&n).unwrap_or(&main).clone();
                 let result = (|| {
-                    // Check first, so a broken link cannot retire the change but not the skill.
-                    let target = s.dir.join("skills").join(&n);
-                    for scope in SCOPES {
-                        ensure!(
-                            link_target(&root, scope, &n)?.as_ref() == Some(&target),
-                            "link missing or changed; preserved"
-                        );
-                    }
+                    // Check both before moving either, or a failure would lose only the change.
+                    let skill = snapshot_kind(&p, &root, &s, &n, Kind::Active)?;
                     if s.index.drafts.contains_key(&n) {
-                        retire(&p, &root, &mut s, &n, Kind::Draft)?;
+                        retire(&p, &root, &mut s, &n)?;
                     }
-                    retire(&p, &root, &mut s, &n, Kind::Active)?;
+                    withdraw(&p, &mut s, &skill, true, || Ok(()))?;
                     Ok(format!("RETIRED: {n}: 14일 동안 사용 기록이 없습니다."))
                 })();
                 report(&n, result);
@@ -166,7 +160,7 @@ pub fn apply(home: &Path, claude: &Path, dir: &Path, model: &str) -> Result<()> 
         let result = (|| {
             let c = snapshot(&p, &root, &s, &n)?;
             if let Some(reason) = refusal(home, claude, &root, &s, &c, model)? {
-                retire(&p, &root, &mut s, &n, Kind::Draft)?;
+                retire(&p, &root, &mut s, &n)?;
                 return Ok(format!("REFUSED: {n}: {reason}"));
             }
             install_with(&p, &c, &mut s, || Ok(()))?;
@@ -178,8 +172,8 @@ pub fn apply(home: &Path, claude: &Path, dir: &Path, model: &str) -> Result<()> 
     Ok(())
 }
 
-fn retire(p: &Project, root: &Path, s: &mut Store, n: &str, kind: Kind) -> Result<()> {
-    let c = snapshot_remove(p, root, s, n, Some(kind))?;
+fn retire(p: &Project, root: &Path, s: &mut Store, n: &str) -> Result<()> {
+    let c = snapshot_remove(p, root, s, n, Some(Kind::Draft))?;
     withdraw(p, s, &c, true, || Ok(()))
 }
 
