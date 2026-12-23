@@ -561,6 +561,11 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             assert_eq!(fs::read_to_string(&state).unwrap(), original);
         }
         f.log(
+            "legacy-log.jsonl",
+            &[(repo.clone(), "not a persistent session")],
+            30000,
+        );
+        f.log(
             &format!("{ID}.jsonl"),
             &[
                 (repo.clone(), "fixture input, never persisted"),
@@ -592,11 +597,18 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             std::thread::sleep(Duration::from_millis(10));
         }
         let start = f.root.join("entered").exists();
+        let contested = matches!(
+            fs::File::open(&dir).unwrap().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        );
         let mut b = command(&f, &repo, &[]).spawn().unwrap();
         fs::remove_file(marker).unwrap();
         assert!(a.wait().unwrap().success());
         assert!(b.wait().unwrap().success());
-        assert!(start);
+        assert!(
+            start && contested,
+            "the first real CLI must hold the project lock before the second starts"
+        );
         assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "x");
         assert!(dir.join("state.json").is_file());
     }

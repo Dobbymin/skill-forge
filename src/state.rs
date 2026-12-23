@@ -41,6 +41,14 @@ impl Store {
             crate::project::common_dir(&dir).is_none(),
             "state location is inside a Git repository"
         );
+        // Even a Git safe-directory/configuration error must not turn a worktree
+        // into an apparently safe local storage location.
+        for ancestor in dir.ancestors() {
+            match fs::symlink_metadata(ancestor.join(".git")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => anyhow::bail!("cannot verify state location outside worktrees"),
+            }
+        }
         let lock = File::open(&dir).context("cannot open project lock")?;
         lock.lock().context("cannot acquire project lock")?;
         let path = dir.join("state.json");

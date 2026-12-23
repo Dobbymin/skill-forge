@@ -143,6 +143,11 @@ fn run(
         if done == MAX_SESSIONS {
             break;
         }
+        // Only Claude UUID logs have a durable identity. Ignore unrelated top-level
+        // files before reading them, not as a recurring batch error.
+        if persist && state::session_id(&log).is_none() {
+            continue;
+        }
         let Ok(file) = fs::File::open(&log) else {
             continue;
         };
@@ -155,8 +160,6 @@ fn run(
         };
         let mut record = if persist {
             let Some(id) = state::session_id(&log) else {
-                failed += 1;
-                println!("ERROR: invalid persistent session identifier");
                 continue;
             };
             let Ok(offset) = reader.stream_position() else {

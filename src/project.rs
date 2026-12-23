@@ -127,7 +127,8 @@ struct Location<'a> {
 }
 
 // Read only record headers to establish ownership. A mixed or unprovable
-// session must never become input to extraction or the model.
+// session must never become input to extraction or the model. Success consumes the
+// complete snapshot to EOF; persistent callers use that byte position as the checkpoint.
 pub fn session(
     reader: impl BufRead,
     projects: &[Project],
