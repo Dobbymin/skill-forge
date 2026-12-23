@@ -56,6 +56,9 @@ enum Cmd {
         /// Only collect sessions belonging to this registered Git repository
         #[arg(long)]
         project: Option<PathBuf>,
+        /// Then install vetted candidates and retire unused skills without asking
+        #[arg(long, requires = "project", conflicts_with_all = ["dry_run", "show_input"])]
+        auto: bool,
         /// Print decisions without updating local state
         #[arg(long)]
         dry_run: bool,
@@ -93,20 +96,40 @@ fn main() -> Result<()> {
         Cmd::Remove { name, kind } => manage::remove(&home, &name, kind),
         Cmd::Run {
             project,
+            auto,
             dry_run,
             show_input,
             model,
             include_user_context,
             plugin_root,
-        } => run(
-            &home,
-            &claude,
-            (show_input, dry_run),
-            &model,
-            include_user_context,
-            &plugin_root,
-            project.as_deref(),
-        ),
+        } => {
+            ensure!(cfg!(unix) || !auto, "--auto requires macOS or Linux");
+            let scope = project.as_deref();
+            #[cfg(unix)]
+            let unattended = scope.filter(|_| auto);
+            #[cfg(unix)]
+            if let Some(dir) = unattended {
+                manage::auto::resume(&home, dir)?;
+            }
+            let collected = run(
+                &home,
+                &claude,
+                (show_input, dry_run),
+                &model,
+                include_user_context,
+                &plugin_root,
+                scope,
+            );
+            // One refused session must not hold back candidates that are already complete.
+            #[cfg(unix)]
+            if let Some(dir) = unattended
+                && let Err(err) = manage::auto::apply(&home, &claude, dir, &model)
+            {
+                println!("ERROR: {err:#}");
+                return collected.and(Err(err));
+            }
+            collected
+        }
     }
 }
 

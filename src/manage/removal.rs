@@ -6,7 +6,7 @@ pub enum Kind {
     Draft,
     Active,
 }
-const REMOVE: &str = "removal.json";
+pub(super) const REMOVE: &str = "removal.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,6 +170,16 @@ pub(super) fn uninstall_with(
     c: &Choice,
     barrier: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    withdraw(p, s, c, false, barrier)
+}
+/// Take an item out of use. `keep` files its text under `retired` in the same commit.
+pub(super) fn withdraw(
+    p: &Project,
+    s: &mut Store,
+    c: &Choice,
+    keep: bool,
+    barrier: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let root = &c.root;
     let n = &c.name;
     ensure!(
@@ -180,6 +190,13 @@ pub(super) fn uninstall_with(
     change_file(&journal, None, Some(&serde_json::to_vec(c)?))?;
     let result = (|| -> Result<()> {
         let mut next = s.index.clone();
+        if keep {
+            let mut item = c.item.clone();
+            if let Some(older) = next.retired.remove(n) {
+                item.evidence.extend(older.evidence);
+            }
+            next.retired.insert(n.clone(), item);
+        }
         match c.kind {
             Kind::Draft => {
                 next.drafts.remove(n);
@@ -303,7 +320,7 @@ pub fn list(home: &Path, all: bool) -> Result<()> {
             continue;
         };
         println!("  활성 {}/{}", s.index.active.len(), LIMIT);
-        if s.index.active.is_empty() && s.index.drafts.is_empty() {
+        if s.index.active.is_empty() && s.index.drafts.is_empty() && s.index.retired.is_empty() {
             println!("  항목 없음");
         }
         for (n, d) in &s.index.drafts {
@@ -325,6 +342,9 @@ pub fn list(home: &Path, all: bool) -> Result<()> {
         }
         for (n, d) in &s.index.active {
             println!("  활성 {} / 근거 {}개", n, d.evidence.len());
+        }
+        for n in s.index.retired.keys() {
+            println!("  보관 {n}");
         }
     }
     ensure!(failures == 0, "일부 프로젝트 목록을 읽지 못했습니다.");
