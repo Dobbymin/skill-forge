@@ -29,11 +29,7 @@ impl Fixture {
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(tmp.join("bin")).unwrap();
         fs::create_dir_all(tmp.join("claude/projects/bucket")).unwrap();
-        let init = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .env_remove("GIT_DIR")
-            .status();
+        let init = git().args(["init", "-q"]).current_dir(&repo).status();
         assert!(init.unwrap().success());
         let mut f = Self {
             tmp,
@@ -76,10 +72,7 @@ impl Fixture {
             ][..],
             &["worktree", "add", "-q", "--detach", path.to_str().unwrap()][..],
         ] {
-            let git = Command::new("git")
-                .args(args)
-                .current_dir(&self.repo)
-                .status();
+            let git = git().args(args).current_dir(&self.repo).status();
             assert!(git.unwrap().success());
         }
         path
@@ -178,12 +171,25 @@ impl Fixture {
         f.age(f.store.join("skills/check-first/SKILL.md"), days);
         f
     }
+    fn busy(&self) {
+        self.log("busy.jsonl", call("another-skill"), 1);
+    }
     fn log(&self, path: &str, record: Value, days: u64) {
         let file = self.tmp.join("claude/projects/bucket").join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, record.to_string()).unwrap();
         self.age(file, days);
     }
+}
+/// A hook's GIT_* variables would point these commands at the real repository.
+fn git() -> Command {
+    let mut git = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(key);
+        }
+    }
+    git
 }
 fn call(skill: &str) -> Value {
     json!({"type":"assistant","cwd":"/deleted/worktree","message":{"content":[
@@ -328,6 +334,7 @@ fn journal_and_skill_of_another_worktree_are_handled() {
     assert!(ok && out.contains("MOVED: check-first"), "{out}");
     assert!(f.linked("check-first"));
     f.age(f.store.join("skills/check-first/SKILL.md"), 15);
+    f.busy();
     let (ok, out) = f.auto();
     assert!(
         ok && out.contains("RETIRED") && !f.linked("check-first"),
@@ -369,6 +376,7 @@ fn retired_texts_of_one_name_are_all_kept() {
     f.reviewer(Some("reject"));
     assert!(f.auto().1.contains("REFUSED"));
     f.age(f.store.join("skills/check-first/SKILL.md"), 15);
+    f.busy();
     assert!(f.auto().1.contains("RETIRED"));
     let retired = &f.state()["retired"];
     assert_eq!(retired["check-first"]["content"], "refused steps");
@@ -393,6 +401,7 @@ fn reviewer_sees_linked_long_instructions_and_installed_skills() {
         ),
         (".claude/rules/deep/a.md", "FOLDER_RULE"),
         ("docs/more.md", "IMPORTED_RULE @more.md"),
+        ("CLAUDE.local.md", "LOCAL_RULE"),
     ] {
         fs::write(f.repo.join(name), text).unwrap();
     }
@@ -409,7 +418,13 @@ fn reviewer_sees_linked_long_instructions_and_installed_skills() {
     fs::remove_file(f.tmp.join("calls")).unwrap();
     assert!(f.auto().0 && f.linked("second"));
     let input = fs::read_to_string(f.tmp.join("calls")).unwrap();
-    for rule in ["LAST_RULE", "NESTED_RULE", "FOLDER_RULE", "IMPORTED_RULE"] {
+    for rule in [
+        "LAST_RULE",
+        "LOCAL_RULE",
+        "NESTED_RULE",
+        "FOLDER_RULE",
+        "IMPORTED_RULE",
+    ] {
         assert_eq!(input.matches(rule).count(), 1, "{rule}");
     }
     assert!(input.contains("fixture steps") && input.contains("second steps"));
@@ -424,4 +439,55 @@ fn reviewer_sees_linked_long_instructions_and_installed_skills() {
         f.state()["active"]["check-first"]["content"],
         "fixture steps"
     );
+}
+
+#[test]
+fn moved_worktree_keeps_its_links_and_is_cleaned_on_retirement() {
+    let f = Fixture::new("moved");
+    let old = f.worktree();
+    f.promoted_in(&old);
+    let new = f.tmp.join("elsewhere");
+    let moved = git()
+        .args([
+            "worktree",
+            "move",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+        ])
+        .current_dir(&f.repo)
+        .status();
+    assert!(moved.unwrap().success());
+    let (ok, out) = f.auto();
+    assert!(
+        ok && out.contains("MOVED") && !f.linked("check-first"),
+        "{out}"
+    );
+    let link = new.join(".claude/skills/check-first");
+    assert!(link.is_symlink());
+    f.age(f.store.join("skills/check-first/SKILL.md"), 15);
+    f.busy();
+    let (ok, out) = f.auto();
+    assert!(ok && out.contains("RETIRED") && !link.is_symlink(), "{out}");
+}
+
+#[test]
+fn no_recent_logs_and_broken_links_retire_nothing() {
+    let f = Fixture::installed("quiet", 15);
+    assert!(f.auto().0 && f.linked("check-first"));
+    f.patch("better steps");
+    let mut state = f.state();
+    // One session is not enough to review the change, so only retirement could move it.
+    let id = state["drafts"]["check-first"]["evidence"][0].clone();
+    state["drafts"]["check-first"]["evidence"] = json!([id]);
+    fs::write(f.store.join("state.json"), state.to_string()).unwrap();
+    f.view(
+        "check-first",
+        "better steps",
+        &[id.as_str().unwrap().into()],
+    );
+    fs::remove_file(f.repo.join(".claude/skills/check-first")).unwrap();
+    f.busy();
+    assert!(!f.auto().0);
+    let state = f.state();
+    assert!(state["drafts"]["check-first"].is_object() && state["retired"].is_null());
 }

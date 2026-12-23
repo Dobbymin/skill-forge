@@ -53,10 +53,24 @@ pub fn resume(home: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A deleted worktree took its links along. Link its skills in the main checkout instead.
+/// The recorded worktree is gone. Follow its links if it was moved, else link the main checkout.
 fn rehome(p: &Project, main: &Path, s: &mut Store, n: &str) -> Result<()> {
-    check_untracked(main, n)?;
     let target = s.dir.join("skills").join(n);
+    let listed = project::git_at(main)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()?;
+    ensure!(listed.status.success(), "cannot list worktrees");
+    let mut home = main.to_owned();
+    for field in std::str::from_utf8(&listed.stdout)?.split('\0') {
+        if let Some(path) = field.strip_prefix("worktree ")
+            && let Ok(path) = fs::canonicalize(path)
+            && link_target(&path, SCOPES[0], n)?.as_ref() == Some(&target)
+        {
+            home = path;
+        }
+    }
+    let main = home.as_path();
+    check_untracked(main, n)?;
     for scope in SCOPES {
         let ignored = project::git_at(main)
             .args(["check-ignore", "--no-index", "-q", "--"])
@@ -116,6 +130,14 @@ pub fn apply(home: &Path, claude: &Path, dir: &Path, model: &str) -> Result<()> 
                 cancel::check()?;
                 let root = s.index.installed.get(&n).unwrap_or(&main).clone();
                 let result = (|| {
+                    // Check first, so a broken link cannot retire the change but not the skill.
+                    let target = s.dir.join("skills").join(&n);
+                    for scope in SCOPES {
+                        ensure!(
+                            link_target(&root, scope, &n)?.as_ref() == Some(&target),
+                            "link missing or changed; preserved"
+                        );
+                    }
                     if s.index.drafts.contains_key(&n) {
                         retire(&p, &root, &mut s, &n, Kind::Draft)?;
                     }
@@ -229,9 +251,14 @@ fn refusal(
 fn instructions(root: &Path) -> Result<String> {
     static IMPORT: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?:^|\s)@([^\s`]+)").expect("import pattern"));
-    let mut queue: Vec<PathBuf> = ["AGENTS.md", ".claude/CLAUDE.md", "CLAUDE.md"]
-        .map(|name| root.join(name))
-        .into();
+    let mut queue: Vec<PathBuf> = [
+        "AGENTS.md",
+        "CLAUDE.local.md",
+        ".claude/CLAUDE.md",
+        "CLAUDE.md",
+    ]
+    .map(|name| root.join(name))
+    .into();
     let mut folders = vec![root.join(".claude/rules")];
     while let Some(dir) = folders.pop() {
         if is_missing(&dir) {
@@ -293,7 +320,11 @@ fn idle(claude: &Path, s: &Store) -> Result<BTreeSet<String>> {
         }
     }
     if !names.is_empty() {
-        scan(&claude.join("projects"), &mut names).context("cannot read session logs")?;
+        let logs =
+            scan(&claude.join("projects"), &mut names).context("cannot read session logs")?;
+        if logs == 0 {
+            names.clear(); // No recent work, or the wrong folder: nothing shows disuse.
+        }
     }
     Ok(names)
 }
@@ -305,19 +336,21 @@ fn older(p: &Path) -> Result<bool> {
         .is_ok_and(|age| age > IDLE))
 }
 
-/// Drops every name used in a recent log, subagent logs included. Project is ignored on purpose:
+/// Drops every name used in a recent log, subagent logs included, and counts those logs. Project is ignored on purpose:
 /// a deleted worktree no longer proves its owner, and a false match only keeps a skill longer.
 // shortcut: Codex use is not counted, add its logs when skills are used mainly from Codex.
-fn scan(dir: &Path, unused: &mut BTreeSet<String>) -> Result<()> {
+fn scan(dir: &Path, unused: &mut BTreeSet<String>) -> Result<usize> {
+    let mut logs = 0;
     for entry in fs::read_dir(dir)? {
         cancel::check()?;
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            scan(&path, unused)?;
+            logs += scan(&path, unused)?;
         } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") && !older(&path)?
         {
+            logs += 1;
             for line in BufReader::new(File::open(&path)?).split(b'\n') {
                 let line = line?;
                 let line = String::from_utf8_lossy(&line);
@@ -329,7 +362,7 @@ fn scan(dir: &Path, unused: &mut BTreeSet<String>) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(logs)
 }
 
 fn uses(record: &Value, n: &str) -> bool {
