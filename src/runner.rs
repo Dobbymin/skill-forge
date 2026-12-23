@@ -217,25 +217,51 @@ mod tests {
     }
     #[test]
     fn cleans_ordinary_descendants_on_success_and_timeout() {
-        let d = std::env::temp_dir().join(format!("forge-group-test-{}", std::process::id()));
-        std::fs::create_dir(&d).unwrap();
+        let d = (0u32..)
+            .find_map(|i| {
+                let p =
+                    std::env::temp_dir().join(format!("forge-group-{}-{i}", std::process::id()));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => Some(p),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("cannot create group fixture: {e}"),
+                }
+            })
+            .unwrap();
         for (script, timeout, success) in [
             (
-                "(sleep 1; echo BAD > leaked) & echo done",
-                Duration::from_secs(4),
+                "sleep 30 & echo $! > pid; echo done",
+                Duration::from_secs(5),
                 true,
             ),
             (
-                "(sleep 1; echo BAD > leaked) & wait",
-                Duration::from_millis(250),
+                "sleep 30 & echo $! > pid; wait",
+                Duration::from_secs(2),
                 false,
             ),
         ] {
             let out = bounded("/bin/sh", &["-c", script], b"", &d, timeout, 64, 64);
             assert_eq!(out.is_ok(), success, "{out:?}");
+            let pid = std::fs::read_to_string(d.join("pid")).unwrap();
+            let pid = pid.trim().parse::<u32>().unwrap().to_string();
+            std::fs::remove_file(d.join("pid")).unwrap();
+            let since = Instant::now();
+            loop {
+                let ps = Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pid])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8(ps.stdout).unwrap();
+                if state.trim().is_empty() || state.trim().starts_with('Z') {
+                    break;
+                }
+                assert!(
+                    since.elapsed() < Duration::from_secs(3),
+                    "descendant still alive"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
-        std::thread::sleep(Duration::from_millis(1100));
-        assert!(!d.join("leaked").exists());
         std::fs::remove_dir(d).unwrap();
     }
 }

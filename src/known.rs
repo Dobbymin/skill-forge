@@ -58,6 +58,19 @@ fn metadata(path: &Path) -> Result<(Option<String>, String)> {
     };
     Ok((field("name:"), field("description:").unwrap_or_default()))
 }
+pub fn validate(claude: &Path, include_user: bool, plugins: &[std::path::PathBuf]) -> Result<()> {
+    ensure!(
+        !include_user || directory(claude),
+        "user context must be a real directory"
+    );
+    for p in plugins {
+        ensure!(
+            directory(p) && directory(&p.join("skills")),
+            "invalid plugin root"
+        );
+    }
+    Ok(())
+}
 pub fn collect(
     claude: &Path,
     root: &Path,

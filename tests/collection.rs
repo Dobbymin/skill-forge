@@ -436,3 +436,32 @@ cat "$HOME/reply.json"
         assert!(!String::from_utf8(o.stdout).unwrap().contains("BAD_MARKER"));
     }
 }
+
+#[test]
+fn one_unreadable_scope_does_not_block_other_registered_projects() {
+    let f = Fixture::new();
+    let bad = f.repo("bad");
+    let good = f.repo("good");
+    f.cli(&bad, &["init"]);
+    f.cli(&good, &["init"]);
+    let dir = bad.join(".claude/skills/broken");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), "---\nname: unclosed\n").unwrap();
+    f.log(
+        "bad.jsonl",
+        &[(bad, "BAD_TRANSCRIPT_MUST_NOT_APPEAR")],
+        27000,
+    );
+    f.log("good.jsonl", &[(good, "GOOD_PROJECT")], 28000);
+    let run = Command::new(env!("CARGO_BIN_EXE_skill-forge"))
+        .args(["run", "--show-input"])
+        .env("HOME", &f.root)
+        .env("SKILL_FORGE_HOME", f.root.join("forge"))
+        .env("CLAUDE_CONFIG_DIR", f.root.join("claude"))
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let out = String::from_utf8(run.stdout).unwrap();
+    assert!(out.contains("GOOD_PROJECT") && out.contains("2 session(s), 1 error(s)"));
+    assert!(!out.contains("BAD_TRANSCRIPT_MUST_NOT_APPEAR"));
+}

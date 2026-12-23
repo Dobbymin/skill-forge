@@ -128,6 +128,7 @@ fn run(
     include_user: bool,
     plugins: &[PathBuf],
 ) -> Result<()> {
+    known::validate(claude, include_user, plugins)?;
     let projects = project::load(home);
     if projects.is_empty() {
         bail!("no registered repository, run `skill-forge init` inside one");
@@ -155,8 +156,11 @@ fn run(
             continue;
         };
         done += 1;
-        let known = known::collect(claude, &root, include_user, plugins)
-            .map_err(|_| anyhow::anyhow!("cannot safely read existing skills or instructions"))?;
+        let Ok(known) = known::collect(claude, &root, include_user, plugins) else {
+            failed += 1;
+            println!("ERROR: session {done}: cannot safely read existing skills or instructions");
+            continue;
+        };
         let input = format!(
             "{}\n## Session transcript\n{}",
             known.text, session.transcript
