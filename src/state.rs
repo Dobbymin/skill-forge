@@ -20,6 +20,10 @@ pub struct Index {
     /// A later item of the same name is filed as `name~2`, so no text is ever replaced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired: Catalog,
+    /// Earlier texts of changed skills, filed the same way. The active skill inherits their
+    /// sessions, so these are not counted as separate evidence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replaced: Catalog,
     #[serde(default)]
     version: u8,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -109,6 +113,17 @@ fn ensure_dir(dir: &Path) -> Result<()> {
     };
     Ok(())
 }
+/// Files an item under the first free key: `name`, `name~2`, and so on.
+#[cfg(unix)]
+pub fn file(shelf: &mut Catalog, n: &str, item: crate::draft::Draft) {
+    let mut key = n.to_owned();
+    let mut i = 1;
+    while shelf.contains_key(&key) {
+        i += 1;
+        key = format!("{n}~{i}");
+    }
+    shelf.insert(key, item);
+}
 impl Index {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -123,7 +138,7 @@ impl Index {
                     .iter()
                     .chain(self.active.iter())
                     .all(|(name, d)| draft::name(name) && d.validate())
-                && self.retired.iter().all(|(key, d)| {
+                && self.retired.iter().chain(&self.replaced).all(|(key, d)| {
                     draft::name(key.split('~').next().unwrap_or_default()) && d.validate()
                 }),
             "invalid local catalog"
