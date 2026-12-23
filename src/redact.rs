@@ -95,3 +95,21 @@ mod folded_credentials {
         assert_eq!(super::redact("bearer of good news"), "bearer of good news");
     }
 }
+
+#[cfg(test)]
+mod punctuation {
+    #[test]
+    fn key_values_do_not_leak_suffixes_after_punctuation() {
+        for s in [
+            r"DB_PASSWORD=some;synthetic-suffix",
+            r"PASSWORD=left]synthetic-suffix",
+            r"SECRET=left}synthetic-suffix",
+            r"API_KEY=left\ synthetic-suffix",
+            "PASSWD=left'synthetic-suffix'",
+        ] {
+            let out = super::redact(s);
+            assert!(!out.contains("synthetic-suffix"));
+            assert_eq!(super::redact(&out), out);
+        }
+    }
+}
