@@ -1,0 +1,30 @@
+namespace skillforge
+
+@derive(Eq, Ord)
+priv struct Candidate {
+    age: u64,
+    bucket: str,
+    path: str,
+}
+
+priv fn recent_logs(root: str, now: i64) -> Vec<Candidate> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let logs: Vec<Candidate> = []
+    let buckets = std.sys.Fs.list(root)?
+    for bucket in buckets {
+        if bucket.kind != .Dir { continue }
+        let dir = "$root/${bucket.name}"
+        let entries = std.sys.Fs.list(dir) ?? []
+        for file in entries {
+            if file.kind != .File || file.name == ".jsonl" || !std.text.ends_with(file.name, ".jsonl") { continue }
+            let path = "$dir/${file.name}"
+            let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+            let .Some(st) = info else { continue }
+            let age = std.i64.checked_sub(now, st.modified.ns) ?? -1
+            if st.kind == .File && age >= 0 && recent(age.to_u64()) {
+                logs.push(Candidate { age: age.to_u64(), bucket: bucket.name.clone(), path: move path })
+            }
+        }
+    }
+    logs.sort()
+    logs
+}

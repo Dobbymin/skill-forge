@@ -1,0 +1,90 @@
+namespace skillforge
+
+priv fn m0_dir_name(dir: str) -> bool {
+    let parts = std.text.split(dir, "/")
+    let leaf = ""
+    if parts.len() == 3 && parts[0] == "" && parts[1] == "tmp" {
+        leaf = parts[2].clone()
+    } else if parts.len() == 4 && parts[0] == "" && parts[1] == "private" && parts[2] == "tmp" {
+        leaf = parts[3].clone()
+    } else { return false }
+    std.text.starts_with(leaf, "skillforge-m0-") && leaf.len() > 14
+}
+
+priv fn m0_layout(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let here = std.sys.Fs.stat(".")?
+    let named = std.sys.Fs.lstat(dir)?
+    if named.kind != .Dir || here.dev != named.dev || here.inode != named.inode ||
+        (here.mode & 511) != 448 { return false }
+    let marker = false
+    let body = false
+    for entry in std.sys.Fs.list(".")? {
+        if entry.name != "m0.marker" && entry.name != "m0.body" && entry.name != "m0.redo" {
+            return false
+        }
+        let info = std.sys.Fs.lstat(entry.name)?
+        if info.kind != .File || info.nlink != 1 { return false }
+        if entry.name == "m0.marker" { marker = true }
+        if entry.name == "m0.body" { body = true }
+    }
+    if !marker || !body { return false }
+    std.sys.Fs.read_text("m0.marker")? == "skillforge-recovery-m0:${here.dev}:${here.inode}\n"
+}
+
+priv fn m0_pending() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(".")? {
+        if entry.name == "m0.redo" { return true }
+    }
+    false
+}
+
+priv fn m0_pause() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("READY\n")?
+    let _ = std.sys.Stdio.read_all_bytes(8)?
+}
+
+pub fn recovery_probe(dir: str, phase: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !m0_dir_name(dir) || (phase != "run" && phase != "journal" && phase != "body" && phase != "hold") {
+        return 3
+    }
+    let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = std.sys.Fs.stat_fd(fd)?
+    if locked.kind != .Dir { return 3 }
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok => {},
+        .Err(error) => {
+            if error.kind is .WouldBlock { return 4 }
+            fail error
+        },
+    }
+    let here = std.sys.Fs.stat(".")?
+    if here.dev != locked.dev || here.inode != locked.inode || !m0_layout(dir)? { return 3 }
+    if phase == "hold" { m0_pause()?; return 0 }
+
+    let before = "m0-before\n"
+    let after = "m0-after\n"
+    let redo = "M0-REDO/1\nbefore=m0-before\nafter=m0-after\n"
+    let current = std.sys.Fs.read_text("m0.body")?
+    if current != before && current != after { return 3 }
+    if m0_pending()? {
+        if std.sys.Fs.read_text("m0.redo")? != redo { return 3 }
+    } else {
+        if current == after { return 0 }
+        std.sys.Fs.write_durable("m0.redo", redo, .Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("."))?
+    }
+    if phase == "journal" { m0_pause()? }
+    if !m0_layout(dir)? || std.sys.Fs.read_text("m0.redo")? != redo { return 3 }
+    let actual = std.sys.Fs.read_text("m0.body")?
+    if actual == before {
+        std.sys.Fs.write_durable("m0.body", after, .Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("."))?
+    } else if actual != after { return 3 }
+    if phase == "body" { m0_pause()? }
+    if !m0_layout(dir)? || std.sys.Fs.read_text("m0.body")? != after ||
+        std.sys.Fs.read_text("m0.redo")? != redo { return 3 }
+    std.sys.Fs.remove("m0.redo")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("."))?
+    0
+}

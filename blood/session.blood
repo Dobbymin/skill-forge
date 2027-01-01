@@ -1,0 +1,256 @@
+namespace skillforge
+
+priv fn sj_headers(v: std.json.Value) -> bool {
+    let .Object { keys, values } = v else { return false }
+    if keys.len() != values.len() { return false }
+    for field in ["type", "cwd", "isMeta", "isSidechain"] {
+        let count = 0u64
+        for i in 0..keys.len() {
+            if keys.get(i) == field { count = count + 1 }
+        }
+        if count > 1 { return false }
+        if count == 1 {
+            let x = v.get(field) ?? .Null
+            if field == "type" || field == "cwd" {
+                if !x.is_null() && !x.is_str() { return false }
+            } else if !x.is_bool() { return false }
+        }
+    }
+    true
+}
+
+priv fn sj_text(v: std.json.Value, key: str, fallback: str) -> str {
+    let x = v.get(key) ?? .Null
+    if x.as_str() is .Some(s) { return s.clone() }
+    fallback.clone()
+}
+
+priv fn sj_true(v: std.json.Value, key: str) -> bool {
+    let x = v.get(key) ?? .Null
+    if x.as_bool() is .Some(b) { return b }
+    false
+}
+
+priv fn sj_len(v: std.json.Value) -> u64 {
+    if v.is_array() { v.len() } else { 0 }
+}
+
+priv fn sj_git(dir: str, flag: str) -> Option<str> needs { std.sys.Process } {
+    if !std.text.starts_with(dir, "/") || std.text.split(dir, "\0").len() != 1 {
+        return .None
+    }
+    let cmd = std.sys.argv_command(["/usr/bin/git", "-C", dir.clone(), "rev-parse", "--path-format=absolute", flag.clone()])
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"])
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output) = result else { return .None }
+    let path = output.stdout
+    if !std.text.starts_with(path, "/") || !std.text.ends_with(path, "\n") { return .None }
+    .Some(path[0..path.len() - 1].clone())
+}
+
+priv fn sj_same(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x: Option<std.sys.Stat> = try std.sys.Fs.stat(a)
+    let y: Option<std.sys.Stat> = try std.sys.Fs.stat(b)
+    let .Some(p) = x else { return false }
+    let .Some(q) = y else { return false }
+    p.kind == .Dir && q.kind == .Dir && p.dev == q.dev && p.inode == q.inode
+}
+
+priv fn sj_seen(paths: Vec<str>, cwd: str) -> bool {
+    for p in paths {
+        if p == cwd { return true }
+    }
+    false
+}
+
+priv fn sj_registered(paths: Vec<str>, common: str) -> bool needs { std.sys.Fs } {
+    for p in paths {
+        if sj_same(p, common) { return true }
+    }
+    false
+}
+
+priv fn sj_offset(s: str, count: u64) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() {
+        if s.is_char_boundary(i) {
+            if n == count { return i }
+            n = n + 1
+        }
+    }
+    s.len()
+}
+
+priv fn sj_field(input: str, limit: u64, previous: bool, pem: regex.Matcher,
+                 tags: regex.Matcher, filter: Redactor, home: str) -> (str, bool) fails { std.Malformed } {
+    let inside = previous
+    let clean = ""
+    let last = 0u64
+    for hit in pem.captures_all(input) {
+        let .Some(span) = hit.get(0) else { fail std.Malformed { at: last } }
+        let .Some(kind) = hit.text(input, 1) else { fail std.Malformed { at: last } }
+        if !inside { clean.push(input[last..span.lo]) }
+        inside = kind == "BEGIN"
+        if inside { clean.push("[PRIVATE_KEY]") }
+        last = span.hi
+    }
+    if !inside { clean.push(input[last..input.len()]) }
+
+    let visible = ""
+    let stack: Vec<str> = []
+    let depth = 0u64
+    last = 0
+    for hit in tags.captures_all(clean) {
+        let .Some(span) = hit.get(0) else { fail std.Malformed { at: last } }
+        let .Some(slash) = hit.text(clean, 1) else { fail std.Malformed { at: last } }
+        let .Some(raw) = hit.text(clean, 2) else { fail std.Malformed { at: last } }
+        let name = std.text.ascii_lower_str(raw)
+        if depth == 0 { visible.push(clean[last..span.lo]) }
+        if slash == "/" {
+            if depth > 0 && stack[depth - 1] == name { depth = depth - 1 }
+        } else {
+            if depth == 0 { visible.push("[omitted]") }
+            if depth == stack.len() { stack.push(name.clone()) } else { stack[depth] = name.clone() }
+            depth = depth + 1
+        }
+        last = span.hi
+    }
+    if depth == 0 { visible.push(clean[last..clean.len()]) }
+    let masked = filter.redact(visible, home)?
+    if std.text.char_count(masked) <= limit { return (move masked, inside) }
+    let end = sj_offset(masked, limit - 1)
+    let clipped = masked[0..end].clone()
+    clipped.push("…")
+    (move clipped, inside)
+}
+
+priv fn sj_user_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let parts: Vec<str> = []
+    for i in 0..sj_len(content) {
+        let b = content.at(i) ?? .Null
+        if sj_text(b, "type", "") == "text" {
+            let t = b.get("text") ?? .Null
+            if t.as_str() is .Some(s) { parts.push(s.clone()) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn sj_error_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    for i in 0..sj_len(content) {
+        let b = content.at(i) ?? .Null
+        if sj_text(b, "type", "") == "text" { return sj_text(b, "text", "") }
+    }
+    ""
+}
+
+priv fn sj_blank(text: str, blank: regex.Matcher) -> bool {
+    text == "" || !blank.captures_all(text).is_empty()
+}
+
+priv fn sj_extract(records: Vec<std.json.Value>, home: str, blank: regex.Matcher) -> Option<str> fails { std.Malformed, regex.Refused } {
+    let pem = regex.Matcher.compile("-----(BEGIN|END) [A-Z0-9 -]*PRIVATE KEY-----",
+                                    regex.CompileOptions { budget: .Runtime })?
+    let tags = regex.Matcher.compile("(?i)<(/?)(system-reminder|pasted_content[a-z0-9_-]*)(?:\\s[^>]*)?>",
+                                     regex.CompileOptions { budget: .Runtime })?
+    let filter = Redactor.new()?
+    let lines: Vec<str> = []
+    let human = false
+    let in_key = false
+    for rec in records {
+        let kind = sj_text(rec, "type", "")
+        let msg = rec.get("message") ?? .Null
+        let content = msg.get("content") ?? .Null
+        if kind == "user" && sj_text(rec, "turnOrigin", "") == "human" {
+            let (safe, next) = sj_field(sj_user_text(content), 2000, in_key, pem, tags, filter, home)?
+            in_key = next
+            if !sj_blank(std.text.replace(safe, "[omitted]", ""), blank) {
+                lines.push("USER: $safe")
+                human = true
+            }
+            continue
+        }
+        for i in 0..sj_len(content) {
+            let b = content.at(i) ?? .Null
+            let typ = sj_text(b, "type", "")
+            let prefix = ""
+            let text = ""
+            let limit = 0u64
+            if kind == "assistant" && typ == "text" {
+                prefix = "ASSISTANT: "
+                text = sj_text(b, "text", "")
+                limit = 800
+            } else if kind == "assistant" && typ == "tool_use" {
+                prefix = "TOOL: "
+                text = sj_text(b, "name", "?")
+                limit = 64
+            } else if kind == "user" && typ == "tool_result" && sj_true(b, "is_error") {
+                prefix = "TOOL_ERROR: "
+                text = sj_error_text(b.get("content") ?? .Null)
+                limit = 200
+            } else { continue }
+            let (safe, next) = sj_field(text, limit, in_key, pem, tags, filter, home)?
+            in_key = next
+            lines.push("${prefix}${safe}")
+        }
+    }
+    if !human { return .None }
+    let transcript = std.text.join(lines, "\n")
+    let n = std.text.char_count(transcript)
+    if n <= 30000 { return .Some(move transcript) }
+    let start = sj_offset(transcript, n - 30000)
+    .Some(transcript[start..transcript.len()].clone())
+}
+
+priv fn sj_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Stdio.read_all_bytes(4194304)?
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+pub fn session_transcript(args: Vec<str>, input: str, home: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } fails { std.Malformed, regex.Refused } {
+    if args.len() < 2 { return .None }
+    let registered: Vec<str> = []
+    for i in 1..args.len() {
+        let .Some(top) = sj_git(args[i], "--show-toplevel") else { return .None }
+        if !sj_same(args[i], top) { return .None }
+        let .Some(common) = sj_git(args[i], "--git-common-dir") else { return .None }
+        registered.push(move common)
+    }
+    let checked: Vec<str> = []
+    let owner: Option<str> = .None
+    let records: Vec<std.json.Value> = []
+    let blank = regex.Matcher.compile("\\A\\p{White_Space}+\\z", regex.CompileOptions { budget: .Runtime })?
+    for line in std.text.split(input, "\n") {
+        if sj_blank(line, blank) { continue }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+        let .Some(rec) = parsed else { return .None }
+        if !sj_headers(rec) { return .None }
+        if sj_true(rec, "isSidechain") || sj_true(rec, "isMeta") { continue }
+        let kind = sj_text(rec, "type", "")
+        if kind != "user" && kind != "assistant" { continue }
+        let value = rec.get("cwd") ?? .Null
+        if value.as_str() is .Some(cwd) {
+            if !sj_seen(checked, cwd) {
+                let .Some(common) = sj_git(cwd, "--git-common-dir") else { return .None }
+                if !sj_registered(registered, common) { return .None }
+                if owner is .Some(old) {
+                    if !sj_same(old, common) { return .None }
+                } else {
+                    let .Some(top) = sj_git(cwd, "--show-toplevel") else { return .None }
+                    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(top)
+                    let .Some(root) = st else { return .None }
+                    if root.kind != .Dir { return .None }
+                    owner = .Some(common.clone())
+                }
+                checked.push(cwd.clone())
+            }
+        }
+        if owner is .None { return .None }
+        records.push(move rec)
+    }
+    sj_extract(records, home, blank)?
+}

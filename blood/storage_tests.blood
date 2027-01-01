@@ -1,0 +1,33 @@
+namespace skillforge
+
+test "한국어 FTS5 검색은 토큰 단위로 동작한다" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("test.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE VIRTUAL TABLE memories USING fts5(body)")?
+        let _ = db.exec("INSERT INTO memories VALUES ('배포 전 생성 파일 검사'), ('인증 오류')")?
+        assert db.query("SELECT rowid FROM memories WHERE memories MATCH '배포'")?.len() == 1
+        assert db.query("SELECT rowid FROM memories WHERE memories MATCH '배포할'")?.is_empty()
+    }
+}
+
+test "임시 디스크에서 커밋은 유지하고 롤백한 기억은 검색하지 않는다" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("memories.db")?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE VIRTUAL TABLE memories USING fts5(body)")?
+            let _ = db.exec("INSERT INTO memories VALUES ('배포 검사')")?
+            let _ = db.exec("BEGIN")?
+            let _ = db.exec("INSERT INTO memories VALUES ('인증 실패')")?
+            let _ = db.exec("ROLLBACK")?
+        }
+        let reader = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move reader)
+        assert reader.query("SELECT rowid FROM memories WHERE memories MATCH '배포'")?.len() == 1
+        assert reader.query("SELECT rowid FROM memories WHERE memories MATCH '인증'")?.is_empty()
+    }
+}
