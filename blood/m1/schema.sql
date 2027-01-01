@@ -1,0 +1,11 @@
+CREATE TABLE project(id TEXT PRIMARY KEY NOT NULL, v1_version INTEGER NOT NULL CHECK(v1_version=1));
+CREATE TABLE session(id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES project, offset TEXT NOT NULL, quarantined INTEGER NOT NULL CHECK(quarantined IN (0,1)));
+CREATE TABLE event(session_id TEXT PRIMARY KEY NOT NULL REFERENCES session, decision TEXT NOT NULL);
+CREATE TABLE evidence(id TEXT PRIMARY KEY NOT NULL REFERENCES session);
+CREATE TABLE item(id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES project, shelf TEXT NOT NULL CHECK(shelf IN ('drafts','active','retired','replaced')), name TEXT NOT NULL, UNIQUE(project_id,shelf,name));
+CREATE TABLE version(id TEXT PRIMARY KEY NOT NULL, item_id TEXT NOT NULL REFERENCES item, path TEXT NOT NULL, digest TEXT NOT NULL, description TEXT NOT NULL, content TEXT NOT NULL, patch TEXT NOT NULL, UNIQUE(item_id,digest));
+CREATE TABLE support(version_id TEXT NOT NULL REFERENCES version, evidence_id TEXT NOT NULL REFERENCES evidence, PRIMARY KEY(version_id,evidence_id));
+CREATE TABLE install(item_id TEXT NOT NULL REFERENCES item, scope TEXT NOT NULL, root TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(item_id,scope));
+CREATE TABLE job(id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES project, request_key TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(project_id,request_key));
+CREATE TABLE setting(project_id TEXT NOT NULL REFERENCES project, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(project_id,key));
+CREATE VIRTUAL TABLE search USING fts5(version_id,body);

@@ -13,3 +13,4 @@ cargo test --locked --bin skill-forge blood_tests:: -- --ignored
 python3 scripts/test-blood-recovery.py
 cargo test --locked --test collection persistence::blood_m0_ -- --ignored --nocapture
 cargo test --locked --bin skill-forge runner::tests::blood_runner_contract -- --ignored --exact
+cargo test --locked --bin skill-forge m1_tests::rehearsal -- --ignored --exact

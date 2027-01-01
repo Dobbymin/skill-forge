@@ -1,0 +1,47 @@
+namespace skillforge
+
+priv fn sql_error(stage: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes("M1 SQL failed: $stage\n")?
+    1
+}
+
+// Built only in the private rehearsal package, never installed as a command.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let mode = args[0].clone()
+        let marker: Option<str> = try std.sys.Fs.read_text("m1.fixture")
+        if marker != .Some("synthetic M1\n") { return 2 }
+        let opened: Option<bsqlite.Database> = try bsqlite.Database.open_rw("m1.sqlite")
+        let .Some(db) = opened else { return sql_error("open")? }
+        defer bsqlite.Database.close(move db)
+        match try db.exec("PRAGMA foreign_keys=ON") { .Err(_) => { return sql_error("foreign_keys")? }, _ => {}, }
+        if mode == "interop" {
+            match try db.query("SELECT id FROM probe WHERE id=7 AND label='한글'") {
+                .Ok(rows) => { if rows.len() != 1 { return sql_error("interop probe count")? } },
+                .Err(_) => { return sql_error("interop probe")? },
+            }
+            match try db.exec("INSERT INTO child VALUES(99)") { .Err(_) => {}, _ => { return sql_error("interop FK accepted")? }, }
+            match try db.exec("INSERT INTO child VALUES(7)") { .Err(_) => { return sql_error("interop insert")? }, _ => {}, }
+            return 0
+        }
+        if mode != "import" && mode != "transaction" { return 2 }
+        let plan: Option<str> = try std.sys.Fs.read_text("plan.sql")
+        let .Some(sql) = plan else { return sql_error("read plan")? }
+        match try db.exec("BEGIN IMMEDIATE") { .Err(_) => { return sql_error("begin")? }, _ => {}, }
+        let number = 0u64
+        for stmt in std.text.split(sql, "\n") {
+            if stmt == "" { continue }
+            number = number + 1
+            match try db.exec(stmt) { .Err(_) => { return sql_error("plan statement $number")? }, _ => {}, }
+        }
+        if mode == "transaction" {
+            match try std.sys.Stdio.write_out("READY\n") { .Err(_) => { return 1 }, _ => {}, }
+            match try std.sys.Stdio.read_all_bytes(8) { .Err(_) => {}, _ => {}, }
+            return 1
+        }
+        match try db.exec("COMMIT") { .Err(_) => { return sql_error("commit")? }, _ => {}, }
+        0
+    }
+}
