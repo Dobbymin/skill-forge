@@ -83,7 +83,7 @@ priv fn sj_offset(s: str, count: u64) -> u64 {
 }
 
 priv fn sj_field(input: str, limit: u64, previous: bool, pem: regex.Matcher,
-                 tags: regex.Matcher, filter: Redactor) -> (str, bool) fails { std.Malformed } {
+                 tags: regex.Matcher, filter: Redactor, home: str) -> (str, bool) fails { std.Malformed } {
     let inside = previous
     let clean = ""
     let last = 0u64
@@ -117,7 +117,7 @@ priv fn sj_field(input: str, limit: u64, previous: bool, pem: regex.Matcher,
         last = span.hi
     }
     if depth == 0 { visible.push(clean[last..clean.len()]) }
-    let masked = filter.redact(visible, "")?
+    let masked = filter.redact(visible, home)?
     if std.text.char_count(masked) <= limit { return (move masked, inside) }
     let end = sj_offset(masked, limit - 1)
     let clipped = masked[0..end].clone()
@@ -147,7 +147,7 @@ priv fn sj_error_text(content: std.json.Value) -> str {
     ""
 }
 
-priv fn sj_extract(records: Vec<std.json.Value>) -> Option<str> fails { std.Malformed, regex.Refused } {
+priv fn sj_extract(records: Vec<std.json.Value>, home: str) -> Option<str> fails { std.Malformed, regex.Refused } {
     let pem = regex.Matcher.compile("-----(BEGIN|END) [A-Z0-9 -]*PRIVATE KEY-----",
                                     regex.CompileOptions { budget: .Runtime })?
     let tags = regex.Matcher.compile("(?i)<(/?)(system-reminder|pasted_content[a-z0-9_-]*)(?:\\s[^>]*)?>",
@@ -161,7 +161,7 @@ priv fn sj_extract(records: Vec<std.json.Value>) -> Option<str> fails { std.Malf
         let msg = rec.get("message") ?? .Null
         let content = msg.get("content") ?? .Null
         if kind == "user" && sj_text(rec, "turnOrigin", "") == "human" {
-            let (safe, next) = sj_field(sj_user_text(content), 2000, in_key, pem, tags, filter)?
+            let (safe, next) = sj_field(sj_user_text(content), 2000, in_key, pem, tags, filter, home)?
             in_key = next
             if std.text.trim(std.text.replace(safe, "[omitted]", "")) != "" {
                 lines.push("USER: $safe")
@@ -188,7 +188,7 @@ priv fn sj_extract(records: Vec<std.json.Value>) -> Option<str> fails { std.Malf
                 text = sj_error_text(b.get("content") ?? .Null)
                 limit = 200
             } else { continue }
-            let (safe, next) = sj_field(text, limit, in_key, pem, tags, filter)?
+            let (safe, next) = sj_field(text, limit, in_key, pem, tags, filter, home)?
             in_key = next
             lines.push("${prefix}${safe}")
         }
@@ -202,12 +202,12 @@ priv fn sj_extract(records: Vec<std.json.Value>) -> Option<str> fails { std.Malf
 }
 
 priv fn sj_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let bytes = std.sys.Stdio.read_all_bytes(4194305)?
-    if bytes.len() > 4194304 { fail std.Malformed { at: 4194304 } }
+    let bytes = std.sys.Stdio.read_all_bytes(4194304)?
     std.text.from_utf8_slice(bytes.view_of())?
 }
 
-pub fn session_transcript(args: Vec<str>, input: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+pub fn session_transcript(args: Vec<str>, input: str, home: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } fails { std.Malformed, regex.Refused } {
     if args.len() < 2 { return .None }
     let registered: Vec<str> = []
     for i in 1..args.len() {
@@ -247,5 +247,5 @@ pub fn session_transcript(args: Vec<str>, input: str) -> Option<str> needs { std
         if owner is .None { return .None }
         records.push(move rec)
     }
-    sj_extract(records) ?? .None
+    sj_extract(records, home)?
 }

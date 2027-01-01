@@ -520,6 +520,182 @@ printf '%s\n' '{"is_error":false,"subtype":"success","structured_output":{"actio
             );
         cmd
     }
+    const BLOOD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/blood/skillforge");
+
+    fn blood(f: &Fixture) -> Command {
+        let mut cmd = Command::new(BLOOD);
+        cmd.env_clear()
+            .env("HOME", &f.root)
+            .env("PATH", "/usr/bin:/bin");
+        cmd
+    }
+
+    #[test]
+    #[ignore = "M0: built Blood binary"]
+    fn blood_m0_custom_home() {
+        let (f, repo, _) = setup();
+        let sample = format!("합성 {0}/example {0}/한글", f.root.display());
+        let plain = f.root.join("sample");
+        fs::write(&plain, &sample).unwrap();
+        f.log(&format!("{ID}.jsonl"), &[(repo.clone(), &sample)], 30000);
+        let preview = f.show();
+        let rust = preview
+            .lines()
+            .find_map(|s| s.strip_prefix("USER: "))
+            .unwrap();
+        assert_eq!(rust, "합성 ~/example ~/한글");
+
+        let mask = blood(&f)
+            .arg("--mask")
+            .stdin(fs::File::open(plain).unwrap())
+            .output()
+            .unwrap();
+        assert!(mask.status.success());
+        assert_eq!(mask.stdout, rust.as_bytes());
+        let log = f.root.join(format!("claude/projects/bucket/{ID}.jsonl"));
+        let session = blood(&f)
+            .arg("--session")
+            .arg(repo)
+            .stdin(fs::File::open(log).unwrap())
+            .output()
+            .unwrap();
+        assert!(session.status.success());
+        assert_eq!(session.stdout, format!("USER: {rust}").as_bytes());
+    }
+
+    #[test]
+    #[ignore = "M0: synthetic replay, Rust dispatch versus Blood selection only"]
+    fn blood_m0_replay() {
+        use std::hash::{DefaultHasher, Hasher};
+        use std::os::unix::fs::symlink;
+        use std::time::Instant;
+
+        for case in ["create", "reject", "lost", "break-save"] {
+            let (f, repo, dir) = setup();
+            let state = dir.join("state.json");
+            let log = f.root.join(format!("claude/projects/bucket/{ID}.jsonl"));
+            let offset = fs::metadata(log).unwrap().len();
+            let external = f.root.join("link-target");
+            fs::create_dir(&external).unwrap();
+            fs::write(external.join("SKILL.md"), b"manual fixture\n").unwrap();
+            let skills = repo.join(".claude/skills");
+            fs::create_dir_all(&skills).unwrap();
+            let link = skills.join("guarded");
+            symlink(&external, &link).unwrap();
+
+            let retry = matches!(case, "lost" | "break-save");
+            if retry {
+                // The fixture reads stdin and counts the call before exit 7 or the save fault.
+                fs::write(f.root.join(if case == "lost" { "fail" } else { case }), "").unwrap();
+            } else {
+                let d = if case == "create" {
+                    json!({"action":"create","name":"m0-example","description":"fixture","content":"synthetic body"})
+                } else {
+                    json!({"action":"reinforce","draft":"guarded"})
+                };
+                fs::write(
+                    f.root.join("decision"),
+                    json!({"is_error":false,"subtype":"success","structured_output":d}).to_string(),
+                )
+                .unwrap();
+            }
+
+            let snapshot = || {
+                let bytes = match fs::read(&state) {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(e) => panic!("unexpected checkpoint: {e}"),
+                };
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let e = &value["sessions"][ID];
+                assert_eq!(
+                    e["decision"]["action"],
+                    if case == "create" { "create" } else { "skip" }
+                );
+                assert_eq!(e["offset"].as_u64(), Some(offset));
+                let mut h = DefaultHasher::new();
+                h.write(&bytes);
+                Some((e["offset"].as_u64().unwrap(), h.finish(), bytes))
+            };
+            let mut calls = 0;
+            for attempt in 1..=3 {
+                let before = snapshot();
+                let saved = before
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), |(n, _, _)| n.to_string());
+                let selected = blood(&f)
+                    .args(["30000000000000", &saved, &offset.to_string(), ID])
+                    .output()
+                    .unwrap();
+                assert!(selected.status.success());
+                let send = attempt == 1 || (attempt == 2 && retry);
+                assert_eq!(
+                    selected.stdout.as_slice(),
+                    if send { b"1\n" } else { b"0\n" }
+                );
+
+                let start = Instant::now();
+                let run = command(&f, &repo, &[]).output().unwrap();
+                let elapsed = start.elapsed();
+                assert!(
+                    elapsed < Duration::from_secs(60),
+                    "{case} #{attempt}: {elapsed:?}"
+                );
+                assert_eq!(
+                    run.status.success(),
+                    attempt != 1 || case == "create",
+                    "{case} #{attempt}"
+                );
+                calls += usize::from(send);
+                assert_eq!(
+                    fs::read(f.root.join("calls")).unwrap(),
+                    vec![b'x'; calls],
+                    "{case} #{attempt}"
+                );
+                assert_eq!(fs::read_link(&link).unwrap(), external);
+                assert_eq!(
+                    fs::read(external.join("SKILL.md")).unwrap().as_slice(),
+                    b"manual fixture\n"
+                );
+                assert_eq!(fs::read_dir(&external).unwrap().count(), 1);
+
+                if attempt == 1 && case == "break-save" {
+                    assert!(
+                        String::from_utf8_lossy(&run.stdout).contains("cannot save project state")
+                    );
+                    assert!(fs::symlink_metadata(&state).unwrap().is_dir());
+                    fs::remove_dir(&state).unwrap(); // remove only the fixture's empty obstruction
+                    fs::remove_file(f.root.join("break-save")).unwrap();
+                }
+                if attempt == 1 && case == "lost" {
+                    fs::remove_file(f.root.join("fail")).unwrap();
+                }
+                if attempt == 1 && case == "reject" {
+                    assert!(String::from_utf8_lossy(&run.stdout).contains("rejected answer"));
+                }
+                let after = snapshot();
+                assert_eq!(after.is_none(), attempt == 1 && retry);
+                if !send {
+                    assert_eq!(before, after, "checkpoint hash or bytes changed on replay");
+                }
+                eprintln!(
+                    "{case} #{attempt}: calls={calls} elapsed={elapsed:?} state_hash={:?}",
+                    after.as_ref().map(|(_, hash, _)| hash)
+                );
+                let draft = dir.join("_drafts/m0-example/SKILL.md");
+                if case == "create" {
+                    assert!(
+                        fs::read_to_string(draft)
+                            .unwrap()
+                            .contains("synthetic body")
+                    );
+                } else {
+                    assert!(!draft.exists());
+                }
+            }
+        }
+    }
+
     #[test]
     fn checkpoints_only_after_durable_success_and_replaces_grown_session() {
         let (f, repo, dir) = setup();

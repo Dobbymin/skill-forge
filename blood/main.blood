@@ -21,9 +21,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, regex.
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--session" {
             if args.len() < 2 { return 3 }
-            let read: Option<str> = try sj_input()
-            let .Some(input) = read else { return 3 }
-            let .Some(text) = session_transcript(args, input) else { return 3 }
+            let input = sj_input()?
+            let home = if std.sys.Env.var("HOME") is .Some(s) { s.clone() } else { "" }
+            let .Some(text) = session_transcript(args, input, home)? else { return 3 }
             std.sys.Stdio.write_out(text)?
             return 0
         }
@@ -35,7 +35,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, regex.
             let bytes = std.sys.Stdio.read_all_bytes(65536)?
             let text = std.text.from_utf8_slice(bytes.view_of())?
             let filter = Redactor.new()?
-            std.sys.Stdio.write_out(filter.redact(text, "")?)?
+            let home = if std.sys.Env.var("HOME") is .Some(s) { s.clone() } else { "" }
+            std.sys.Stdio.write_out(filter.redact(text, home)?)?
             return 0
         }
         if args.len() == 3 && args[0] == "--scan" {

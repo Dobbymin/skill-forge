@@ -1,10 +1,30 @@
 use super::*;
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::process::{Command, Stdio};
 
 const BLOOD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/blood/skillforge");
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Result<Self> {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("forge-{label}-{}-{stamp}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 #[ignore = "blood build 후 실행"]
@@ -24,9 +44,8 @@ fn selection() -> Result<()> {
         }
     }
     assert_eq!(ids.len(), 248);
-    let dir = std::env::temp_dir().join(format!("forge-blood-state-{}", std::process::id()));
-    fs::create_dir(&dir)?;
-    let mut store = state::Store::open(&dir)?;
+    let scratch = Scratch::new("state")?;
+    let mut store = state::Store::open(&scratch.0)?;
     let start = QUIET.as_nanos() as u64;
     let end = WINDOW.as_nanos() as u64;
     for (saved, offset) in [
@@ -73,16 +92,14 @@ fn selection() -> Result<()> {
             );
         }
     }
-    drop(store);
-    fs::remove_dir_all(dir)?;
     Ok(())
 }
 
 #[test]
 #[ignore = "blood build 후 실행"]
 fn scan() -> Result<()> {
-    let root = std::env::temp_dir().join(format!("forge-blood-scan-{}", std::process::id()));
-    fs::create_dir(&root)?;
+    let scratch = Scratch::new("scan")?;
+    let root = &scratch.0;
     let projects = root.join("projects");
     let bucket = projects.join("세션 [1]");
     fs::create_dir_all(bucket.join("nested"))?;
@@ -106,7 +123,7 @@ fn scan() -> Result<()> {
     symlink("nested/hidden.jsonl", bucket.join("link.jsonl"))?;
     symlink(&bucket, projects.join("link"))?;
     fs::create_dir(bucket.join("dir.jsonl"))?;
-    let logs = recent_logs(&root, now)?;
+    let logs = recent_logs(root, now)?;
     assert_eq!(logs.len(), 15);
     let mut expected = Vec::new();
     for path in logs {
@@ -122,7 +139,6 @@ fn scan() -> Result<()> {
                 .to_string(),
         )
         .output()?;
-    fs::remove_dir_all(root)?;
     assert!(output.status.success());
     assert_eq!(output.stdout, expected);
     Ok(())
@@ -207,14 +223,6 @@ fn session_and_batch_parity() -> Result<()> {
     use serde_json::json;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::DirBuilderExt;
-
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn git(dir: &Path, home: &Path, args: &[&str]) -> Result<()> {
         let status = project::git_at(dir)
@@ -267,13 +275,7 @@ fn session_and_batch_parity() -> Result<()> {
         }
     }
 
-    let stamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_nanos();
-    let dir = fs::canonicalize(std::env::temp_dir())?
-        .join(format!("forge-session-{}-{stamp}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let scratch = Scratch(dir);
+    let scratch = Scratch::new("session")?;
     let root = &scratch.0;
     let a = root.join("등록 A");
     let linked = root.join("연결 worktree");
@@ -318,6 +320,35 @@ fn session_and_batch_parity() -> Result<()> {
         json!({"type":"user","cwd":p,"turnOrigin":"human","message":{"content":s}}).to_string()
     };
     let input = root.join("synthetic.jsonl");
+    let invoke = |args: &[&str], path: &Path| -> Result<std::process::Output> {
+        Ok(Command::new(BLOOD)
+            .args(args)
+            .env("HOME", root)
+            .stdin(fs::File::open(path)?)
+            .output()?)
+    };
+    let session_args = ["--session", a.to_str().context("UTF-8")?];
+    fs::write(&input, vec![b' '; 4 * 1024 * 1024 + 1])?;
+    let oversized = invoke(&session_args, &input)?;
+    fs::write(&input, [0xff])?;
+    for output in [
+        oversized,
+        invoke(&session_args, &input)?,
+        invoke(&session_args, root)?,
+    ] {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+    }
+    let limit = vec![b' '; 65536];
+    fs::write(&input, &limit)?;
+    let exact = invoke(&["--mask"], &input)?;
+    assert!(exact.status.success());
+    assert_eq!(exact.stdout, limit);
+    fs::write(&input, vec![b' '; 65537])?;
+    let over = invoke(&["--mask"], &input)?;
+    assert_eq!(over.status.code(), Some(1));
+    assert!(over.stdout.is_empty());
+
     let check = |label: &str, log: &str, accepted: bool| -> Result<()> {
         fs::write(&input, log)?;
         let expected = oracle(&input, &projects)?;
@@ -360,6 +391,7 @@ fn session_and_batch_parity() -> Result<()> {
             false,
         ),
         ("absent path", human(&a.join("없는 경로"), "없음"), false),
+        ("empty", String::new(), false),
         ("malformed tail", format!("{first}\n{{"), false),
         (
             "duplicate header",

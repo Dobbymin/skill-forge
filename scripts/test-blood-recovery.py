@@ -65,8 +65,8 @@ def probe(d, phase="run"):
 def run(d, args, expected=0, **kwargs):
     result = sp.run(args, cwd=d, stdin=sp.DEVNULL, capture_output=True,
                     timeout=TIMEOUT, **kwargs)
-    ok = result.returncode == expected if expected is not None else result.returncode > 0
-    require(ok, f"{args}: exit={result.returncode}, stderr={result.stderr!r}")
+    require(result.returncode == expected, f"{args}: exit={result.returncode}, stderr={result.stderr!r}")
+    return result
 
 
 @contextlib.contextmanager
@@ -128,12 +128,13 @@ def crash(phase, wanted):
 
 def invalid():
     for name in ("m0.marker", "m0.body", "m0.redo"):
-        with fixture() as d:
-            (d / "m0.redo").write_bytes(REDO)
-            (d / name).write_bytes(b"manual change\n")
-            initial = snapshot(d)
-            run(d, probe(d), 3)
-            require(snapshot(d) == initial, f"overwrote {name}")
+        for damaged, expected in ((b"manual change\n", 3), (b"\xff", 1)):
+            with fixture() as d:
+                (d / "m0.redo").write_bytes(REDO)
+                (d / name).write_bytes(damaged)
+                initial = snapshot(d)
+                run(d, probe(d), expected)
+                require(snapshot(d) == initial, f"overwrote {name}")
         with fixture() as d, tempfile.TemporaryDirectory(dir=TMP) as other:
             (d / "m0.redo").write_bytes(REDO)
             f = d / name
@@ -167,7 +168,8 @@ def io_failure():
             if pending:
                 (d / "m0.redo").write_bytes(REDO)
             initial = snapshot(d)
-            run(d, probe(d), None, preexec_fn=limit_child)
+            result = run(d, probe(d), 1, preexec_fn=limit_child)
+            require(b"std.sys.IoError" in result.stderr, f"not a write error: {result.stderr!r}")
             require(snapshot(d) == initial, "failed durable write changed fixture")
             run(d, probe(d))
             require((d / "m0.body").read_bytes() == AFTER and not (d / "m0.redo").exists(),
