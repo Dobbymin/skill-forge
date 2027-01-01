@@ -19,6 +19,18 @@ pub fn completed(previous: Option<u64>, offset: u64) -> bool {
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, regex.Refused } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() > 0 && args[0] == "--session" {
+            if args.len() < 2 { return 3 }
+            let read: Option<str> = try sj_input()
+            let .Some(input) = read else { return 3 }
+            let .Some(text) = session_transcript(args, input) else { return 3 }
+            std.sys.Stdio.write_out(text)?
+            return 0
+        }
+        if args.len() > 0 && args[0] == "--m0-recovery" {
+            if args.len() != 3 { return 3 }
+            return recovery_probe(args[1], args[2])?
+        }
         if args.len() == 1 && args[0] == "--mask" {
             let bytes = std.sys.Stdio.read_all_bytes(65536)?
             let text = std.text.from_utf8_slice(bytes.view_of())?

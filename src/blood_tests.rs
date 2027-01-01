@@ -201,3 +201,276 @@ fn masks() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+#[ignore = "blood build 후 실행"]
+fn session_and_batch_parity() -> Result<()> {
+    use serde_json::json;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(dir: &Path, home: &Path, args: &[&str]) -> Result<()> {
+        let status = project::git_at(dir)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .status()?;
+        ensure!(status.success(), "fixture git {args:?}: {status}");
+        Ok(())
+    }
+
+    fn oracle(path: &Path, projects: &[project::Project]) -> Result<Option<String>> {
+        let reader = BufReader::new(fs::File::open(path)?);
+        Ok(
+            project::session(reader, projects).and_then(|(owner, session)| {
+                project::worktree_root(Path::new(&session.cwd), owner)?;
+                Some(session.transcript)
+            }),
+        )
+    }
+
+    fn blood(path: &Path, roots: &[PathBuf]) -> Result<Option<String>> {
+        let output = Command::new(BLOOD)
+            .arg("--session")
+            .args(roots)
+            .stdin(fs::File::open(path)?)
+            .output()?;
+        match output.status.code() {
+            Some(0) => Ok(Some(String::from_utf8(output.stdout)?)),
+            Some(3) if output.stdout.is_empty() => Ok(None),
+            _ => bail!(
+                "--session: {}, stdout {} bytes",
+                output.status,
+                output.stdout.len()
+            ),
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = fs::canonicalize(std::env::temp_dir())?
+        .join(format!("forge-session-{}-{stamp}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let scratch = Scratch(dir);
+    let root = &scratch.0;
+    let a = root.join("등록 A");
+    let linked = root.join("연결 worktree");
+    let sub = linked.join("src");
+    let b = root.join("등록 B");
+    let outside = root.join("미등록");
+    for p in [&a, &b, &outside] {
+        fs::create_dir(p)?;
+        git(p, root, &["init", "-q"])?;
+    }
+    git(&a, root, &["commit", "--allow-empty", "-qm", "fixture"])?;
+    git(
+        &a,
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().context("UTF-8")?,
+            "HEAD",
+        ],
+    )?;
+    fs::create_dir(&sub)?;
+    let roots = [a.clone(), b.clone()];
+    let registry = root.join("registry");
+    for p in &roots {
+        project::register(&registry, p)?;
+    }
+    let projects = project::load(&registry);
+    assert_eq!(projects.len(), 2);
+    let common = project::common_dir(&a).context("fixture common dir")?;
+    let owner = projects
+        .iter()
+        .find(|p| p.git_dir == common)
+        .context("registered A")?;
+    assert_eq!(project::common_dir(&sub).as_ref(), Some(&common));
+    assert_eq!(project::worktree_root(&sub, owner).as_ref(), Some(&linked));
+    assert_eq!(project::worktree_root(&b, owner), None);
+
+    let human = |p: &Path, s: &str| {
+        json!({"type":"user","cwd":p,"turnOrigin":"human","message":{"content":s}}).to_string()
+    };
+    let input = root.join("synthetic.jsonl");
+    let check = |label: &str, log: &str, accepted: bool| -> Result<()> {
+        fs::write(&input, log)?;
+        let expected = oracle(&input, &projects)?;
+        assert_eq!(expected.is_some(), accepted, "{label}: Rust fixture");
+        if let Some(text) = &expected {
+            assert_eq!(
+                &extract::extract(log).context("extract")?.transcript,
+                text,
+                "{label}"
+            );
+        }
+        assert_eq!(blood(&input, &roots)?, expected, "{label}");
+        Ok(())
+    };
+    let first = human(&a, "첫 요청");
+    let no_cwd = r#"{"type":"user","turnOrigin":"human","message":{"content":"이어 쓰기"}}"#;
+    for (label, log, accepted) in [
+        (
+            "linked",
+            format!("{first}\n{}", human(&sub, "같은 저장소")),
+            true,
+        ),
+        ("second registered", human(&b, "별도 등록"), true),
+        ("unregistered", human(&outside, "다른 저장소"), false),
+        (
+            "mixed registered",
+            format!("{first}\n{}", human(&b, "다른 소유자")),
+            false,
+        ),
+        (
+            "mixed outside",
+            format!("{first}\n{}", human(&outside, "미등록")),
+            false,
+        ),
+        ("missing first cwd", format!("{no_cwd}\n{first}"), false),
+        ("inherited cwd", format!("{first}\n{no_cwd}"), true),
+        (
+            "relative cwd",
+            format!("{first}\n{}", human(Path::new("."), "상대")),
+            false,
+        ),
+        ("absent path", human(&a.join("없는 경로"), "없음"), false),
+        ("malformed tail", format!("{first}\n{{"), false),
+        (
+            "duplicate header",
+            format!("{first}\n{{\"type\":\"user\",\"type\":\"assistant\"}}"),
+            false,
+        ),
+        (
+            "no human",
+            json!({"type":"assistant","cwd":a,"message":{"content":[]}}).to_string(),
+            false,
+        ),
+    ] {
+        check(label, &log, accepted)?;
+    }
+    let cwd = serde_json::to_string(&sub)?;
+    check(
+        "duplicate content",
+        &format!(
+            r#"{{"type":"user","cwd":{cwd},"turnOrigin":"human","message":{{"content":"앞","content":"뒤"}}}}"#
+        ),
+        true,
+    )?;
+
+    let rows = [
+        json!({"type":"system","cwd":outside,"message":{"content":"HIDDEN"}}),
+        json!({"type":"user","cwd":outside,"isMeta":true,"turnOrigin":"human","message":{"content":"HIDDEN"}}),
+        json!({"type":"user","cwd":outside,"isSidechain":true,"turnOrigin":"human","message":{"content":"HIDDEN"}}),
+        json!({"type":"user","cwd":sub,"turnOrigin":"human","message":{"content":[
+            {"type":"image","text":"HIDDEN"},{"type":"text","text":"한글 <system-reminder>HIDDEN</system-reminder>"},
+            {"type":"text","text":"API_KEY=fixtureonly <pasted_content_1>HIDDEN</pasted_content_1>"}]}}),
+        json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"HIDDEN"},
+            {"type":"tool_use","name":"Bash","input":{"command":"HIDDEN"}},
+            {"type":"text","text":"설명 -----BEGIN PRIVATE KEY-----"}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","content":"HIDDEN"},
+            {"type":"tool_result","is_error":true,"content":[{"type":"text","text":"SYNTHETIC_PEM_BODY"}]}]}}),
+        json!({"type":"user","turnOrigin":"human","message":{"content":"-----END PRIVATE KEY----- 계속"}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"합성 오류"}]}}),
+    ];
+    check(
+        "filtered blocks",
+        &rows.map(|v| v.to_string()).join("\n"),
+        true,
+    )?;
+    let long = (0..24)
+        .map(|i| human(&sub, &format!("{i:02}{}", "가".repeat(2_100))))
+        .collect::<Vec<_>>()
+        .join("\n");
+    check("Unicode tail", &long, true)?;
+    assert_eq!(
+        extract::extract(&long)
+            .context("long session")?
+            .transcript
+            .chars()
+            .count(),
+        30_000
+    );
+
+    let claude = root.join("claude");
+    let index = claude.join("projects");
+    let bucket = index.join("합성");
+    fs::create_dir_all(&bucket)?;
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    for i in 0..16u64 {
+        let log = match i {
+            0 => human(&outside, "미등록"),
+            2 => "{".to_owned(),
+            7 => no_cwd.to_owned(),
+            _ => human(if i % 2 == 0 { &sub } else { &b }, &format!("배치 {i}")),
+        };
+        let mut file = fs::File::create_new(bucket.join(format!("{i:02}.jsonl")))?;
+        file.write_all(log.as_bytes())?;
+        file.set_modified(now - QUIET - Duration::from_secs(i))?;
+    }
+    let ordered = recent_logs(&claude, now)?;
+    let expected = ordered
+        .iter()
+        .map(|p| oracle(p, &projects).map(|s| s.map(|s| (p.clone(), s))))
+        .filter_map(Result::transpose)
+        .take(MAX_SESSIONS)
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(expected.len(), 10);
+    assert_eq!(expected.last().context("tenth")?.0, bucket.join("12.jsonl"));
+
+    let scan = Command::new(BLOOD)
+        .arg("--scan")
+        .arg(&index)
+        .arg(
+            now.duration_since(SystemTime::UNIX_EPOCH)?
+                .as_nanos()
+                .to_string(),
+        )
+        .output()?;
+    assert!(scan.status.success());
+    let bytes = scan
+        .stdout
+        .strip_suffix(&[0])
+        .context("missing final NUL")?;
+    let paths: Vec<_> = bytes
+        .split(|b| *b == 0)
+        .map(|s| PathBuf::from(OsStr::from_bytes(s)))
+        .collect();
+    assert_eq!(paths, ordered);
+    let mut actual = Vec::new();
+    for p in paths {
+        if let Some(text) = blood(&p, &roots)? {
+            actual.push((p, text));
+            if actual.len() == MAX_SESSIONS {
+                break;
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+    Ok(())
+}

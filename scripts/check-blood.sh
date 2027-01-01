@@ -10,3 +10,4 @@ cd "$(dirname "$0")/.."
   blood build --frozen
 )
 cargo test --locked --bin skill-forge blood_tests:: -- --ignored
+python3 scripts/test-blood-recovery.py
