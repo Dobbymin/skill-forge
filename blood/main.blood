@@ -1,0 +1,72 @@
+namespace skillforge
+
+pub fn valid_id(id: str) -> bool {
+    let parsed: Option<std.Uuid> = try std.Uuid.parse(id)
+    let .Some(uuid) = parsed else { return false }
+    uuid.text() == id
+}
+
+pub fn recent(age_ns: u64) -> bool {
+    let second = 1_000_000_000u64
+    age_ns >= 6 * 3600 * second && age_ns <= 7 * 86400 * second
+}
+
+pub fn completed(previous: Option<u64>, offset: u64) -> bool {
+    let .Some(saved) = previous else { return false }
+    saved >= offset
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, regex.Refused } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--mask" {
+            let bytes = std.sys.Stdio.read_all_bytes(65536)?
+            let text = std.text.from_utf8_slice(bytes.view_of())?
+            let filter = Redactor.new()?
+            std.sys.Stdio.write_out(filter.redact(text, "")?)?
+            return 0
+        }
+        if args.len() == 3 && args[0] == "--scan" {
+            let logs = recent_logs(args[1], std.num.parse_i64(args[2])?)?
+            for log in logs {
+                std.sys.Stdio.write_out("${log.path}\0")?
+            }
+            return 0
+        }
+        if args.len() < 4 {
+            std.sys.Stdio.write_err_bytes("사용법: skillforge AGE_NS SAVED_OR_DASH OFFSET UUID...\n")?
+            return 2
+        }
+        let age = std.num.parse_u64(args[0])?
+        let saved: Option<u64> = if args[1] == "-" { .None } else { .Some(std.num.parse_u64(args[1])?) }
+        let offset = std.num.parse_u64(args[2])?
+        let pending = recent(age) && !completed(saved, offset)
+        for i in 3..args.len() {
+            std.sys.Stdio.write_out(if pending && valid_id(args[i]) { "1\n" } else { "0\n" })?
+        }
+        0
+    }
+}
+
+test "소문자 UUID 형식만 허용한다" {
+    assert valid_id("00000000-0000-0000-0000-000000000000")
+    assert valid_id("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    assert !valid_id("AAAAAAAA-bbbb-cccc-dddd-eeeeeeeeeeee")
+    assert !valid_id("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee가")
+    assert !valid_id("aaaaaaaaabbbb-cccc-dddd-eeeeeeeeeeee")
+    assert !valid_id("")
+}
+
+test "6시간과 7일 양끝을 포함한다" {
+    assert !recent(21599999999999)
+    assert recent(21600000000000)
+    assert recent(604800000000000)
+    assert !recent(604800000000001)
+}
+
+test "완료한 세션이 길어질 때만 다시 처리한다" {
+    assert !completed(.None, 0)
+    assert completed(.Some(50), 49)
+    assert completed(.Some(50), 50)
+    assert !completed(.Some(50), 51)
+}

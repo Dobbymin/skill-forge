@@ -1,3 +1,5 @@
+#[cfg(all(test, unix))]
+mod blood_tests;
 #[cfg(unix)]
 mod cancel;
 mod distill;

@@ -31,3 +31,21 @@ jobs:
             test) cargo test --locked && python3 -B -m unittest discover -s tests -p 'test_launchd.py' ;;
             *) exit 1 ;;
           esac
+
+  blood:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Blood 0.0.30 설치 및 무결성 확인
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-macos-arm64.tar.gz
+          echo "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed  blood.tar.gz" | shasum -a 256 -c -
+          mkdir blood-toolchain
+          tar xzf blood.tar.gz -C blood-toolchain
+          echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+      - name: Blood 검사 및 Rust 결과 대조
+        run: bash scripts/check-blood.sh

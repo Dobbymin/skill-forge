@@ -143,3 +143,17 @@ python3 scripts/launchd.py uninstall
 ## v1 검증 결과
 
 [합성 E2E와 실제 운영 확인 방법](docs/v1-verification.md)을 구분해 정리했습니다. 실제 후보 품질과 하루 운영, 이틀 내 서로 다른 생성 스킬 3개 재사용은 아직 확인하지 못했습니다.
+
+## Blood 전환 비교 시험
+
+현재 설치하고 사용하는 CLI는 Rust로 빌드합니다. `blood/`는 기존 동작을 대조하기 위한 M0 패키지입니다. 운영 세션이나 실제 자격 증명을 비교용 바이너리에 전달하지 마세요. 파일 탐색 결과에 로컬 경로가 포함될 수 있습니다.
+
+Rust 안정판과 [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)을 준비하고 저장소 루트에서 실행합니다. CI의 비교 환경은 Apple Silicon macOS입니다.
+
+```sh
+bash scripts/check-blood.sh
+```
+
+스크립트가 `blood/package.lock`의 의존성을 가져온 뒤 Blood 검사, 테스트, 빌드를 진행합니다. 이어서 같은 체크아웃의 Rust 코드와 세션 판정 10,416건, 후보 파일 15개의 정렬과 제외 조건, 민감 정보 가림 23건을 비교합니다. SQLite FTS5와 롤백은 Blood에서 임시 데이터로만 시험합니다.
+
+기본 `cargo test --locked`는 Blood가 필요한 비교 시험 3개를 건너뜁니다. 위 스크립트가 해당 시험을 별도로 실행합니다. 프로젝트 소유권 검사, 세션 전체의 전송 대상 판정, 운영 DB 이전은 이 시험의 범위에 포함되지 않습니다.

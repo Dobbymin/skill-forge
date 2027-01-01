@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+(
+  cd blood
+  blood pkg fetch
+  blood check --frozen
+  blood lint --frozen
+  blood test --frozen
+  blood build --frozen
+)
+cargo test --locked --bin skill-forge blood_tests:: -- --ignored

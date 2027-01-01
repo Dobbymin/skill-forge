@@ -1,0 +1,51 @@
+namespace skillforge
+
+pub struct Redactor {
+    priv rules: Vec<(regex.Matcher, str)>,
+}
+
+pub fn Redactor.new() -> Redactor fails { regex.Refused } {
+    let rules: Vec<(str, str)> = [
+        ("(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\\z)", "[PRIVATE_KEY]"),
+        ("\\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}|nvapi-[A-Za-z0-9_-]{20,})", "[TOKEN]"),
+        ("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[JWT]"),
+        ("(?i)(\\bauthorization\\s*:\\s*(?:basic|bearer)\\s+)[A-Za-z0-9._~+/=-]+", "[TOKEN]"),
+        ("(?i)\\bbearer\\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer [TOKEN]"),
+        ("(://)[^/\\s:@]+:[^/\\s@]+@", "[CREDENTIALS]@"),
+        ("(?is)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[a-z0-9_]*[\"']?\\s*[:=]\\s*)(?:\"(?:\\\\.|[^\"\\\\])*(?:\"|\\z)|'[^']*(?:'|\\z)|\\\\.|[^\\s\"'\\\\]+)+", "\"[SECRET]\""),
+        ("(?:/Users/|/home/)[^/\\s]+", "~"),
+        ("(?i)[a-z]:\\\\users\\\\[^\\\\\\s]+", "~"),
+        ("\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b", "[EMAIL]"),
+    ]
+    let compiled: Vec<(regex.Matcher, str)> = []
+    for (pattern, replacement) in rules {
+        let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+        compiled.push((move matcher, replacement.clone()))
+    }
+    Redactor { rules: move compiled }
+}
+
+pub fn Redactor.redact(redactor: Redactor, input: str, home: str) -> str fails { std.Malformed } {
+    let text = if home.len() > 1 { std.text.replace(input, home, "~") } else { input.clone() }
+    for (matcher, replacement) in redactor.rules {
+        let matches = matcher.captures_all(text)
+        if matches.is_empty() { continue }
+        let output = ""
+        let start = 0u64
+        for hit in matches {
+            let .Some(span) = hit.get(0) else { fail std.Malformed { at: start } }
+            output.push(text[start..span.lo])
+            if hit.get(1) is .Some(prefix) { output.push(text[prefix.lo..prefix.hi]) }
+            output.push(replacement)
+            start = span.hi
+        }
+        output.push(text[start..text.len()])
+        text = move output
+    }
+    text
+}
+
+test "문맥과 한국어는 보존하고 두 이메일을 가린다" {
+    let filter = Redactor.new()?
+    assert filter.redact("경로 /tmp/mock/a a@b.com 및 x@y.kr", "/tmp/mock")? == "경로 ~/a [EMAIL] 및 [EMAIL]"
+}
