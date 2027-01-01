@@ -147,7 +147,11 @@ priv fn sj_error_text(content: std.json.Value) -> str {
     ""
 }
 
-priv fn sj_extract(records: Vec<std.json.Value>, home: str) -> Option<str> fails { std.Malformed, regex.Refused } {
+priv fn sj_blank(text: str, blank: regex.Matcher) -> bool {
+    text == "" || !blank.captures_all(text).is_empty()
+}
+
+priv fn sj_extract(records: Vec<std.json.Value>, home: str, blank: regex.Matcher) -> Option<str> fails { std.Malformed, regex.Refused } {
     let pem = regex.Matcher.compile("-----(BEGIN|END) [A-Z0-9 -]*PRIVATE KEY-----",
                                     regex.CompileOptions { budget: .Runtime })?
     let tags = regex.Matcher.compile("(?i)<(/?)(system-reminder|pasted_content[a-z0-9_-]*)(?:\\s[^>]*)?>",
@@ -163,7 +167,7 @@ priv fn sj_extract(records: Vec<std.json.Value>, home: str) -> Option<str> fails
         if kind == "user" && sj_text(rec, "turnOrigin", "") == "human" {
             let (safe, next) = sj_field(sj_user_text(content), 2000, in_key, pem, tags, filter, home)?
             in_key = next
-            if std.text.trim(std.text.replace(safe, "[omitted]", "")) != "" {
+            if !sj_blank(std.text.replace(safe, "[omitted]", ""), blank) {
                 lines.push("USER: $safe")
                 human = true
             }
@@ -219,8 +223,9 @@ pub fn session_transcript(args: Vec<str>, input: str, home: str) -> Option<str>
     let checked: Vec<str> = []
     let owner: Option<str> = .None
     let records: Vec<std.json.Value> = []
+    let blank = regex.Matcher.compile("\\A\\p{White_Space}+\\z", regex.CompileOptions { budget: .Runtime })?
     for line in std.text.split(input, "\n") {
-        if std.text.trim(line) == "" { continue }
+        if sj_blank(line, blank) { continue }
         let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
         let .Some(rec) = parsed else { return .None }
         if !sj_headers(rec) { return .None }
@@ -247,5 +252,5 @@ pub fn session_transcript(args: Vec<str>, input: str, home: str) -> Option<str>
         if owner is .None { return .None }
         records.push(move rec)
     }
-    sj_extract(records, home)?
+    sj_extract(records, home, blank)?
 }

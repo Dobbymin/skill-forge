@@ -103,7 +103,7 @@ fn scan() -> Result<()> {
     let projects = root.join("projects");
     let bucket = projects.join("세션 [1]");
     fs::create_dir_all(bucket.join("nested"))?;
-    fs::create_dir_all(projects.join("b"))?;
+    fs::create_dir_all(projects.join("세션 [1]-web"))?;
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     let ns = Duration::from_nanos(1);
     let log =
@@ -111,7 +111,7 @@ fn scan() -> Result<()> {
     for n in (0..12).rev() {
         log(&format!("{n:02}.jsonl"), now - QUIET)?;
     }
-    log("../b/name\n2.jsonl", now - QUIET)?;
+    log("../세션 [1]-web/name\n2.jsonl", now - QUIET)?;
     log("oldest.jsonl", now - WINDOW)?;
     log("middle.jsonl", now - QUIET - ns)?;
     log("young.jsonl", now - QUIET + ns)?;
@@ -125,6 +125,7 @@ fn scan() -> Result<()> {
     fs::create_dir(bucket.join("dir.jsonl"))?;
     let logs = recent_logs(root, now)?;
     assert_eq!(logs.len(), 15);
+    assert!(logs[MAX_SESSIONS - 1].ends_with("09.jsonl"));
     let mut expected = Vec::new();
     for path in logs {
         expected.extend(path.as_os_str().as_encoded_bytes());
@@ -363,6 +364,7 @@ fn session_and_batch_parity() -> Result<()> {
         assert_eq!(blood(&input, &roots)?, expected, "{label}");
         Ok(())
     };
+    let white: String = ('\0'..='\u{3000}').filter(|c| c.is_whitespace()).collect();
     let first = human(&a, "첫 요청");
     let no_cwd = r#"{"type":"user","turnOrigin":"human","message":{"content":"이어 쓰기"}}"#;
     for (label, log, accepted) in [
@@ -392,6 +394,15 @@ fn session_and_batch_parity() -> Result<()> {
         ),
         ("absent path", human(&a.join("없는 경로"), "없음"), false),
         ("empty", String::new(), false),
+        ("whitespace only", human(&a, &white), false),
+        (
+            "omitted + NBSP",
+            human(&a, "<system-reminder>x</system-reminder>\u{a0}"),
+            false,
+        ),
+        ("blank lines", format!("{white}\n{first}"), true),
+        ("visible U+200B", human(&a, "\u{3000}\u{200b}\u{a0}"), true),
+        ("nonblank U+200B line", format!("\u{200b}\n{first}"), false),
         ("malformed tail", format!("{first}\n{{"), false),
         (
             "duplicate header",

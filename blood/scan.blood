@@ -3,6 +3,7 @@ namespace skillforge
 @derive(Eq, Ord)
 priv struct Candidate {
     age: u64,
+    bucket: str,
     path: str,
 }
 
@@ -20,7 +21,7 @@ priv fn recent_logs(root: str, now: i64) -> Vec<Candidate> needs { std.sys.Fs } 
             let .Some(st) = info else { continue }
             let age = std.i64.checked_sub(now, st.modified.ns) ?? -1
             if st.kind == .File && age >= 0 && recent(age.to_u64()) {
-                logs.push(Candidate { age: age.to_u64(), path: move path })
+                logs.push(Candidate { age: age.to_u64(), bucket: bucket.name.clone(), path: move path })
             }
         }
     }
