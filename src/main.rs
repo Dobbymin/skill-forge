@@ -6,6 +6,8 @@ mod distill;
 mod draft;
 mod extract;
 mod known;
+#[cfg(all(test, unix))]
+mod m1_tests;
 #[cfg(unix)]
 mod manage;
 mod project;
