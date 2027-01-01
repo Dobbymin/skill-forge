@@ -179,6 +179,48 @@ fn bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Blood starts this same test binary with a private HOME/PATH for each case.
+    #[test]
+    #[ignore = "requires the Blood 0.0.30 toolchain"]
+    fn blood_runner_contract() -> Result<()> {
+        let Ok(case) = std::env::var("M0_RUNNER_CASE") else {
+            let status = Command::new("python3")
+                .args(["-I", "scripts/test-blood-runner.py"])
+                .arg(std::env::current_exe().unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return Ok(());
+        };
+        let dir = std::env::current_dir().unwrap();
+        assert_eq!(std::env::var_os("HOME"), Some(dir.clone().into_os_string()));
+        assert_eq!(
+            std::env::var_os("PATH"),
+            Some(dir.join("bin").into_os_string())
+        );
+        let (args, input) = ([case.as_str()], std::fs::read(dir.join("input")).unwrap());
+        let result = match case.as_str() {
+            "unread" | "tree-timeout" => bounded(
+                "claude",
+                &args,
+                &input,
+                &dir,
+                Duration::from_secs(2),
+                256 * 1024,
+                64 * 1024,
+            ),
+            _ => call(&args, &input, &dir), // The production 120-second default.
+        };
+        let (status, bytes) = match result {
+            Ok(out) => ("ok", out),
+            Err(e) => ("error", e.to_string().into_bytes()),
+        };
+        std::fs::write(dir.join("receipt"), bytes)?;
+        std::fs::write(dir.join("status"), status)?;
+        Ok(())
+    }
+
     #[test]
     fn bounds_every_stream_and_a_cli_that_never_reads_stdin() {
         let run = |script, input: &[u8], timeout| {

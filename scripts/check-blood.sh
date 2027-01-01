@@ -11,3 +11,4 @@ cd "$(dirname "$0")/.."
 )
 cargo test --locked --bin skill-forge blood_tests:: -- --ignored
 python3 scripts/test-blood-recovery.py
+cargo test --locked --bin skill-forge runner::tests::blood_runner_contract -- --ignored --exact
