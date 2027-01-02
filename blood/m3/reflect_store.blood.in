@@ -39,11 +39,13 @@ priv fn reflect_store_shape(c: ReflectCandidate) -> bool {
         reflect_input_uuid(c.resolution_ref) && c.resolution_ref!=c.source_ref
 }
 
-priv fn reflect_store_same(rows: bsqlite.RowSet, i: u64, c: ReflectCandidate) -> bool fails { bsqlite.Error } {
+priv fn reflect_store_same_fact(rows: bsqlite.RowSet, i: u64, c: ReflectCandidate) -> bool fails { bsqlite.Error } {
     m2_text(rows,i,0)?==c.category && m2_text(rows,i,1)?==c.kind &&
     m2_text(rows,i,2)?==c.actor && m2_text(rows,i,3)?==c.duration && m2_text(rows,i,4)?==c.target &&
-    m2_text(rows,i,5)?==c.resolution_ref && m2_bool(rows,i,6)?==c.known &&
-    m2_bool(rows,i,7)?==c.verified && m2_text(rows,i,8)?==c.action_code
+    m2_bool(rows,i,6)?==c.known && m2_bool(rows,i,7)?==c.verified && m2_text(rows,i,8)?==c.action_code
+}
+priv fn reflect_store_same(rows: bsqlite.RowSet, i: u64, c: ReflectCandidate) -> bool fails { bsqlite.Error } {
+    reflect_store_same_fact(rows,i,c)? && m2_text(rows,i,5)?==c.resolution_ref
 }
 priv fn reflect_store_confirmation(hints: Vec<ReflectConfirmation>, id: str, parent: str) -> bool {
     let count=0u64
@@ -84,12 +86,21 @@ priv fn reflect_store_reconcile(mut db: bsqlite.Database, project: str, session:
 
 // Already inside the authorized caller's immediate transaction. Any conflict
 // must escape that transaction, including a conflict after an earlier insert.
-priv fn reflect_store_receipt(mut db: bsqlite.Database, evidence: str, c: ReflectCandidate)
+priv fn reflect_store_receipt(mut db: bsqlite.Database, evidence: str, observed: Vec<str>, c: ReflectCandidate)
         -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(c.source_ref)]
     let old=db.query_params("SELECT category,kind,actor,duration,target,resolution_ref,known,verified,action_code FROM reflect_candidate WHERE evidence_id=? AND source_ref=?",key.view_of())?
     if !old.is_empty() {
-        if old.len()!=1 || !reflect_store_same(old,0,c)? { fail bsqlite.Error.Constraint }
+        if old.len()!=1 { fail bsqlite.Error.Corrupt }
+        if reflect_store_same(old,0,c)? { return false }
+        // Same evidence and source, exact normalized failure fact. Only the
+        // absent original human witness may differ; the caller already checked
+        // both observed new witnesses. Never replace or append a receipt.
+        let original=m2_text(old,0,5)?
+        if c.category!="resolved_failure" || original=="" || sj_seen(observed,original) ||
+           !reflect_store_same_fact(old,0,c)? { fail bsqlite.Error.Constraint }
+        let alternate: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(c.resolution_ref)]
+        if !db.query_params("SELECT 1 FROM reflect_candidate r JOIN evidence e ON e.id=r.evidence_id JOIN evidence n ON n.id=?1 AND n.project_id=e.project_id AND n.session_id=e.session_id WHERE r.source_ref=?2 OR r.resolution_ref=?2 LIMIT 1",alternate.view_of())?.is_empty() { fail bsqlite.Error.Constraint }
         return false
     }
     let row: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(c.source_ref),
@@ -158,7 +169,7 @@ priv fn reflect_store_inside(mut db: bsqlite.Database, project: str, runtime: st
     let changed=false
     let known=false
     for c in candidates {
-        if reflect_store_receipt(mut db,evidence,c)? {
+        if reflect_store_receipt(mut db,evidence,observed,c)? {
             changed=true
             if c.known { known=true }
         }

@@ -333,6 +333,23 @@ def check(root, path, run):
     call("physical fence does not swallow independent correction", payload, "recorded", incident=fence_incident)
     assert receipts(path, incident=fence_incident) == [correction(755)]
 
+    # Markdown's indented code is not direct user authority. A normal leading
+    # 0–3 spaces remains eligible, so the safeguard cannot just reject all indent.
+    indented_code = []
+    for i, padding in enumerate(("    ", "        ", "\t", " \t")):
+        item = row(760+i, padding + DIRECT)
+        indented_code.append(item)
+        payload = stream(neutral, item)
+        m2_ready("M2 authorizes indented code scope", payload)
+        call("indented code is not a correction", payload, "pending")
+    ordinary_indent = [row(770+i, " " * i + DIRECT) for i in range(4)]
+    indent_incident = digest("m3-indented-code-control")
+    payload = stream(neutral, *indented_code, *ordinary_indent)
+    m2_ready("ordinary direct alongside non-authoritative indented code", payload)
+    call("only independently direct corrections survive indentation guard", payload,
+         "recorded", incident=indent_incident)
+    assert receipts(path, incident=indent_incident) == [correction(770+i) for i in range(4)]
+
     wrong_role = row(22, DIRECT)
     wrong_role["message"]["role"] = "assistant"
     missing_source = row(23, DIRECT)
@@ -545,6 +562,47 @@ def check(root, path, run):
     assert receipts(path, incident=failure_incident) == [report_tuple, resolved_tuple,
         correction(47, action="verify_generated_before_deploy"), correction(48)]
     call("full old failure snapshot after valid partials", stream(*full), "existing", incident=failure_incident)
+    # A later valid confirmation of the very same error is not a new vote and
+    # cannot rewrite the original confirmation UUID, even in a partial replay
+    # omitting that original confirmation. A changed present original still fails.
+    alternate = row(46, CONFIRMED, parent=42)
+    alt_partial = [neutral, bare_use, error, alternate]
+    original_receipts = receipts(path, incident=failure_incident)
+    original_events = query(path, "SELECT * FROM event ORDER BY id")
+    original_evidence = query(path, "SELECT * FROM evidence ORDER BY id")
+    m2_ready("actual alternative confirmation with original omitted", stream(*alt_partial))
+    call("alternative confirmation does not replace old receipt", stream(*alt_partial),
+         "existing", incident=failure_incident)
+    call("alternative without observed error cannot vote", stream(neutral, alternate),
+         "pending", incident=failure_incident)
+    for label, changed in (
+            ("original confirmation now neutral", row(43, NEUTRAL, parent=42)),
+            ("original confirmation now quote", row(43, "> " + CONFIRMED, parent=42)),
+            ("original confirmation now wrong parent", row(43, CONFIRMED, parent=1))):
+        payload = stream(*alt_partial, changed)
+        m2_ready(label + " despite a valid alternative", payload)
+        call(label, payload, None, incident=failure_incident)
+        call(label + " rolls back independent cue", stream(*alt_partial, changed, row(49, PREDEPLOY)),
+             None, incident=failure_incident)
+    wrong_error = [neutral, bare_use, row(42, result(False), human=False, parent=41), alternate]
+    m2_ready("original error changed despite alternative confirmation", stream(*wrong_error))
+    call("alternative cannot hide changed error", stream(*wrong_error, row(49, PREDEPLOY)),
+         None, incident=failure_incident)
+    call("alternative cannot rebind same error to another incident", stream(*alt_partial),
+         None, incident=digest("m3-alternate-failure-rebind"))
+    call("alternative rebind cannot commit another cue", stream(*alt_partial, row(49, PREDEPLOY)),
+         None, incident=digest("m3-alternate-failure-rebind"))
+    assert receipts(path, incident=failure_incident) == original_receipts
+    call("valid alternate plus independent correction", stream(*alt_partial, row(49, PREDEPLOY)),
+         "recorded", incident=failure_incident)
+    assert receipts(path, incident=failure_incident) == original_receipts + [
+        correction(49, action="verify_generated_before_deploy")]
+    assert query(path, "SELECT * FROM event ORDER BY id") == original_events
+    assert query(path, "SELECT * FROM evidence ORDER BY id") == original_evidence
+    assert not query(path, "SELECT source_ref FROM reflect_candidate WHERE source_ref=? OR resolution_ref=?",
+                     (uid(46), uid(46)))
+    call("alternate replay after independent correction", stream(*alt_partial), "existing", incident=failure_incident)
+    call("original proof still replays", stream(*full), "existing", incident=failure_incident)
     # Full one-shot normalization and prefix+append have the same actual refs and durable shape.
     call("one-shot normalized receipts", stream(*[{**r, "sessionId": RESUME} for r in full]),
          "recorded", source=RESUME, incident=failure_incident)

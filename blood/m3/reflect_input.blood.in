@@ -279,6 +279,8 @@ priv fn rfi_balance_user(content: std.json.Value, prefixes: regex.Matcher, compl
 
 priv fn rfi_unquoted(body: str, controls: regex.Matcher) -> bool {
     if body=="" || std.text.trim(body)=="" || !controls.captures_all(body).is_empty() { return false }
+    // Four leading ASCII spaces are a Markdown indented code block, not direct speech.
+    if std.text.starts_with(body,"    ") { return false }
     for mark in ["~~~","<",">","`","\"","'","[","]","{","}","「","」","『","』","《","》","〈","〉"] {
         if std.text.split(body,mark).len()!=1 { return false }
     }
