@@ -388,6 +388,10 @@ def check_security(root, path, run):
     make_repo(repo)
     make_repo(outsider)
     git(repo, "worktree", "add", "-qb", "linked", str(linked))
+    copy = root / "linked-copy"
+    shutil.copytree(linked, copy)
+    (linked / "sub").mkdir()
+    (copy / "sub").mkdir()
     alias = root / "alias"
     alias.symlink_to(repo)
 
@@ -417,6 +421,9 @@ def check_security(root, path, run):
     assert grant("collect", "collect", "local") == "created"
     assert collect(record(repo)) == "ready"
     assert collect(record(linked)) == "ready"
+    assert collect(record(linked / "sub")) == "ready"
+    assert collect(record(copy)) == "denied"
+    assert collect(record(copy / "sub")) == "denied"
     assert collect(record(repo), record(linked)) == "ready"
     assert collect(record(repo), record(outsider)) == "denied"
     assert collect(record(repo), record(alias)) == "denied"
@@ -464,6 +471,10 @@ def check_security(root, path, run):
         (["https://fixture-user:fixture-password@example.invalid/"], "fixture-password"),
         (["sk-abcdefghijklmnopqrstuv"], "abcdefghijklmnopqrstuv"),
         (["fixture@example.invalid"], "fixture@example.invalid"),
+        (["Authorization: Bot opaque-auth-value"], "opaque-auth-value"),
+        (["Authorization: Custom xyzzy-opaque-value"], "xyzzy-opaque-value"),
+        (["sk-abc\ndefghijklmnopqrstuv"], "defghijklmnopqrstuv"),
+        (["-----BE\nGIN PRIVATE KEY-----\nSYNTHETIC-PEM-BODY\n-----END PRIVATE KEY-----"], "SYNTHETIC-PEM-BODY"),
         ([str(root) + "/private"], str(root)),
         (["Authorization: Bearer abcdef", "1234567890"], "1234567890"),
         (["sk-abc", "defghijklmnopqrstuv"], "defghijklmnopqrstuv"),
@@ -473,6 +484,9 @@ def check_security(root, path, run):
         out = mask(parts)
         assert secret not in out, (parts, out)
         assert secret not in mask(parts, 12)
+    for scheme in ("Basic", "Bearer", "Bot", "Custom"):
+        out = mask([f"Authorization: {scheme} opaque-value-123\n일반 문장"])
+        assert "opaque-value-123" not in out and "일반 문장" in out, out
     assert mask(["한글 정상 문장"], 4) == "한글 정"
     assert mask(["safe", "ordinary"]) == "safe\nordinary"
     assert "abcdefghijklmnopqrstuv" not in mask(["prefix sk-abcdefghijklmnopqrstuv"], 20)

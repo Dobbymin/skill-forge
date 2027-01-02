@@ -42,7 +42,7 @@ pub fn security_register(mut db: bsqlite.Database, project: str, root: str, now:
     let .Some(common_before) = security_dir(common) else { return false }
     let .Some(top_again) = sj_git(root,"--show-toplevel") else { return false }
     let .Some(common_again) = sj_git(root,"--git-common-dir") else { return false }
-    if top_again != root || common_again != common { return false }
+    if top_again != root || common_again != common || !security_listed(root,root) { return false }
     let .Some(after) = security_dir(root) else { return false }
     if !security_stat_same(before,after) { return false }
     let .Some(common_after) = security_dir(common) else { return false }
@@ -72,6 +72,34 @@ priv fn security_bound_common(binding: bsqlite.RowSet, path: str) -> bool needs 
     "${st.dev}" == m2_text(binding,0,4)? && "${st.inode}" == m2_text(binding,0,5)?
 }
 
+// Git can resolve a copied linked worktree's .git file to the same common
+// directory. Require membership in Git's actual worktree registry as well.
+priv fn security_listed(root: str, top: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if std.text.split(top,"\n").len()!=1 || std.text.split(top,"\r").len()!=1 { return false }
+    let .Some(before)=security_dir(top) else { return false }
+    let marker: Option<std.sys.Stat> = try std.sys.Fs.lstat("$top/.git")
+    let .Some(git)=marker else { return false }
+    if git.kind!=.Dir && git.kind!=.File { return false }
+    let cmd=std.sys.argv_command(["/usr/bin/git","-C",root.clone(),"worktree","list","--porcelain"])
+    cmd.stdout=std.sys.Stream.Capture
+    cmd.env=.Some(["PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"])
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output)=result else { return false }
+    let found=false
+    for line in std.text.split(output.stdout,"\n") {
+        if line=="worktree $top" { found=true; break }
+    }
+    let .Some(after)=security_dir(top) else { return false }
+    found && security_stat_same(before,after)
+}
+
+priv fn security_cwd(binding: bsqlite.RowSet, cwd: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let .Some(top)=sj_git(cwd,"--show-toplevel") else { return false }
+    if cwd!=top && !std.text.starts_with(cwd,"$top/") { return false }
+    let .Some(common)=sj_git(cwd,"--git-common-dir") else { return false }
+    security_bound_common(binding,common)? && security_listed(m2_text(binding,0,0)?,top)
+}
+
 priv fn security_revalidate(binding: bsqlite.RowSet) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
     let root=m2_text(binding,0,0)?
     let .Some(before) = security_dir(root) else { return false }
@@ -79,7 +107,7 @@ priv fn security_revalidate(binding: bsqlite.RowSet) -> bool needs { std.sys.Fs,
     let .Some(top) = sj_git(root,"--show-toplevel") else { return false }
     let .Some(common) = sj_git(root,"--git-common-dir") else { return false }
     let .Some(after) = security_dir(root) else { return false }
-    top==root && security_stat_same(before,after) && security_bound_common(binding,common)?
+    top==root && security_stat_same(before,after) && security_bound_common(binding,common)? && security_listed(root,root)
 }
 
 priv fn security_action_name(action: str) -> bool {
@@ -151,8 +179,7 @@ pub fn security_collect(mut db: bsqlite.Database, project: str, runtime: str, co
             if already { continue }
             if snapshots.len()>=512 { return .Pending }
             let .Some(st)=security_dir(cwd) else { return .Denied }
-            let .Some(common)=sj_git(cwd,"--git-common-dir") else { return .Denied }
-            if !security_bound_common(binding,common)? { return .Denied }
+            if !security_cwd(binding,cwd)? { return .Denied }
             let .Some(after)=security_dir(cwd) else { return .Denied }
             if !security_stat_same(st,after) { return .Denied }
             snapshots.push(ScopeSnapshot{path:cwd.clone(),dev:"${st.dev}",inode:"${st.inode}"})
@@ -168,8 +195,7 @@ pub fn security_collect(mut db: bsqlite.Database, project: str, runtime: str, co
     for snapshot in snapshots {
         let .Some(st)=security_dir(snapshot.path) else { return .Denied }
         if "${st.dev}"!=snapshot.dev || "${st.inode}"!=snapshot.inode { return .Denied }
-        let .Some(common)=sj_git(snapshot.path,"--git-common-dir") else { return .Denied }
-        if !security_bound_common(binding,common)? { return .Denied }
+        if !security_cwd(binding,snapshot.path)? { return .Denied }
         let .Some(after)=security_dir(snapshot.path) else { return .Denied }
         if !security_stat_same(st,after) { return .Denied }
     }
@@ -192,9 +218,49 @@ pub fn security_prepare_action(mut db: bsqlite.Database, project: str, runtime: 
     .Ready
 }
 
-// Mask before truncation. If a multi-fragment input has any sensitive match
-// even after concatenating boundaries, withhold the whole text rather than
-// risk exposing a fragment. Inputs here are summaries/reports, not raw logs.
+// Normalize boundaries only for detection; the original report's layout is
+// preserved unless a secret may cross a boundary.
+priv fn security_join_lines(text: str, trim: bool) -> str {
+    let parts: Vec<str>=[]
+    for line in std.text.split(text,"\n") {
+        let part=std.text.replace(line,"\r","")
+        parts.push(if trim { std.text.trim(part) } else { part.clone() })
+    }
+    std.text.join(parts,"")
+}
+
+priv fn security_collapse(text: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(std.text.replace(text," ",""),"\t",""),"\r",""),"\n","")
+}
+
+// M2 treats every authorization scheme as sensitive, including folded headers.
+// M0's reference mask remains unchanged.
+priv fn security_headers(text: str) -> Option<str> {
+    let rule: Option<regex.Matcher> = try regex.Matcher.compile("(?i)(\\bauthorization[ \\t]*:[ \\t]*)[^\\r\\n]*(?:\\r?\\n[ \\t]+[^\\r\\n]*)*",regex.CompileOptions{budget:.Runtime})
+    let .Some(matcher)=rule else { return .None }
+    let output=""
+    let start=0u64
+    for hit in matcher.captures_all(text) {
+        let .Some(span)=hit.get(0) else { return .None }
+        let .Some(prefix)=hit.get(1) else { return .None }
+        output.push(text[start..span.lo])
+        output.push(text[prefix.lo..prefix.hi])
+        output.push("[TOKEN]")
+        start=span.hi
+    }
+    output.push(text[start..text.len()])
+    .Some(output)
+}
+
+priv fn security_redact(redactor: Redactor, text: str, home: str) -> Option<str> {
+    let .Some(headers)=security_headers(text) else { return .None }
+    let masked: Option<str> = try redactor.redact(headers,home)
+    masked
+}
+
+// Mask before truncation; test logical lines even when supplied in one string.
+// Comparing each compact form with its already-masked counterpart distinguishes
+// known complete matches from newly discovered fragments.
 pub fn security_mask_summary(parts: Vec<str>, home: str, limit: u64) -> Option<str> {
     if limit==0 || limit>65536 || parts.is_empty() { return .None }
     let size=0u64
@@ -206,21 +272,21 @@ pub fn security_mask_summary(parts: Vec<str>, home: str, limit: u64) -> Option<s
     let joined=std.text.join(parts,"\n")
     let filter: Option<Redactor> = try Redactor.new()
     let .Some(redactor)=filter else { return .None }
-    let masked: Option<str> = try redactor.redact(joined,home)
-    let .Some(s)=masked else { return .None }
+    let .Some(s)=security_redact(redactor,joined,home) else { return .None }
     let text=s.clone()
-    if parts.len()>1 {
-        let compact=std.text.join(parts,"")
-        let collapsed=std.text.replace(std.text.replace(std.text.replace(std.text.replace(compact," ",""),"\t",""),"\r",""),"\n","")
-        let one: Option<str> = try redactor.redact(compact,home)
-        let two: Option<str> = try redactor.redact(collapsed,home)
-        let .Some(a)=one else { return .None }
-        let .Some(b)=two else { return .None }
-        if text!=joined || a!=compact || b!=collapsed { text="[REDACTED_SPLIT]" }
+    if std.text.split(joined,"\n").len()>1 {
+        let base: Option<str> = try redactor.redact(joined,home)
+        let .Some(masked)=base else { return .None }
+        for (raw,known) in [(security_join_lines(joined,false),security_join_lines(masked,false)),
+                            (security_join_lines(joined,true),security_join_lines(masked,true)),
+                            (security_collapse(joined),security_collapse(masked))] {
+            let result: Option<str> = try redactor.redact(raw,home)
+            let .Some(probe)=result else { return .None }
+            if probe!=raw && probe!=known { text="[REDACTED_SPLIT]" }
+        }
     }
     let clipped=text[0..sj_offset(text,limit)].clone()
-    let check: Option<str> = try redactor.redact(clipped,home)
-    let .Some(rechecked)=check else { return .None }
+    let .Some(rechecked)=security_redact(redactor,clipped,home) else { return .None }
     if rechecked!=clipped { return .None }
     .Some(clipped)
 }
