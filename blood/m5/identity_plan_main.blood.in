@@ -1,0 +1,80 @@
+namespace skillforge_identity
+
+priv fn observation(state: str, root: str, common: str, remote: str, local_id: str,
+        fork: bool, choice: str, confirmed: str) -> IdentityObservation {
+    IdentityObservation{state:state.clone(),root:root.clone(),common:common.clone(),
+        remote:remote.clone(),local_id:local_id.clone(),fork:fork,
+        clone_choice:choice.clone(),confirmed_project:confirmed.clone()}
+}
+priv fn clue(state: str, project: str, runtime: str, railcat: str, repository: str,
+        issue: str, branch: str, session: str) -> TaskObservation {
+    TaskObservation{state:state.clone(),project:project.clone(),runtime:runtime.clone(),
+        railcat:railcat.clone(),repository:repository.clone(),issue:issue.clone(),
+        branch:branch.clone(),session:session.clone()}
+}
+priv fn case_line(mut out: str, label: str, p: IdentityPlan) {
+    let key=if p.key=="" { "-" } else { p.key.clone() }
+    let status=p.status.clone()
+    let reason=p.reason.clone()
+    out.push("\ncase\t$label\t$status\t$key\t$reason")
+}
+priv fn fixture_report() -> str {
+    let a=IdentityBinding{project:"project-a",root:"root-a",common:"common-a",remote:"remote-r"}
+    let b=IdentityBinding{project:"project-b",root:"root-b",common:"common-b",remote:"remote-r"}
+    let local=IdentityBinding{project:"project-local",root:"root-local",common:"common-local",remote:""}
+    let known: Vec<IdentityBinding>=[a.clone(),b.clone(),local.clone()]
+    let out="identity-plan/1"
+    case_line(mut out,"current",plan_identity(known,observation("verified","root-a","common-a","remote-r","project-a",false,"none","")))
+    case_line(mut out,"worktree",plan_identity(known,observation("verified","root-worktree","common-a","remote-r","",false,"none","")))
+    let repeated: Vec<IdentityBinding>=[a.clone(),a.clone(),b.clone(),local.clone()]
+    case_line(mut out,"duplicate-binding",plan_identity(repeated,observation("verified","root-worktree","common-a","remote-r","project-a",false,"none","")))
+    case_line(mut out,"clone-unconfirmed",plan_identity(known,observation("verified","root-clone","common-clone","remote-r","project-clone",false,"none","")))
+    case_line(mut out,"clone-separate",plan_identity(known,observation("verified","root-clone","common-clone","remote-r","project-clone",false,"separate","")))
+    case_line(mut out,"clone-confirmed",plan_identity(known,observation("verified","root-clone","common-clone","remote-r","project-clone",false,"same","project-a")))
+    case_line(mut out,"fork-distinct",plan_identity(known,observation("verified","root-fork","common-fork","remote-r","project-fork",true,"none","")))
+    case_line(mut out,"local-distinct",plan_identity(known,observation("verified","root-new","common-new","","project-new",false,"none","")))
+    case_line(mut out,"local-worktree",plan_identity(known,observation("verified","root-local-tree","common-local","","",false,"none","")))
+    case_line(mut out,"move-confirmed",plan_identity(known,observation("moved","root-moved","common-moved","remote-r","project-a",false,"none","project-a")))
+    case_line(mut out,"move-unconfirmed",plan_identity(known,observation("moved","root-moved","common-moved","remote-r","project-a",false,"none","")))
+    case_line(mut out,"root-identity-changed",plan_identity(known,observation("verified","root-a","common-moved","remote-r","project-a",false,"none","")))
+    for state in ["deleted","missing","error","mixed","unknown"] {
+        case_line(mut out,state,plan_identity(known,observation(state,"","","","",false,"none","")))
+    }
+    case_line(mut out,"missing-common",plan_identity(known,observation("verified","root-worktree","","remote-r","project-a",false,"none","")))
+    case_line(mut out,"identity-conflict",plan_identity(known,observation("verified","root-a","common-a","remote-r","project-b",false,"none","")))
+    let conflict: Vec<IdentityBinding>=[a.clone(),IdentityBinding{project:"project-other",root:"root-other",common:"common-a",remote:"remote-other"}]
+    case_line(mut out,"common-ambiguity",plan_identity(conflict,observation("verified","root-tree","common-a","remote-r","",false,"none","")))
+    let t1=TaskBinding{project:"project-a",runtime:"claude_code",task:"task-one",railcat:"rail-one",repository:"repo-one",issue:"issue-seven",branch:"branch-shared",session:"session-x"}
+    let t1b=TaskBinding{project:"project-a",runtime:"codex",task:"task-one",railcat:"rail-one",repository:"repo-one",issue:"issue-seven",branch:"branch-shared",session:"session-y"}
+    let t2=TaskBinding{project:"project-a",runtime:"claude_code",task:"task-two",railcat:"rail-two",repository:"repo-one",issue:"issue-eight",branch:"branch-shared",session:"session-z"}
+    let t3=TaskBinding{project:"project-a",runtime:"codex",task:"task-three",railcat:"rail-three",repository:"repo-two",issue:"issue-seven",branch:"branch-shared",session:"session-x"}
+    let other=TaskBinding{project:"project-b",runtime:"claude_code",task:"task-other",railcat:"rail-one",repository:"repo-one",issue:"issue-seven",branch:"branch-shared",session:"session-x"}
+    let tasks: Vec<TaskBinding>=[t1.clone(),t1b.clone(),t2.clone(),t3.clone(),other.clone()]
+    case_line(mut out,"task-railcat",plan_task(tasks,clue("verified","project-a","claude_code","rail-one","repo-one","issue-seven","branch-shared","session-x")))
+    case_line(mut out,"task-issue",plan_task(tasks,clue("verified","project-a","claude_code","","repo-one","issue-seven","branch-shared","session-new")))
+    case_line(mut out,"task-issue-repository",plan_task(tasks,clue("verified","project-a","codex","","repo-two","issue-seven","","")))
+    case_line(mut out,"task-railcat-conflict",plan_task(tasks,clue("verified","project-a","claude_code","rail-one","repo-one","issue-eight","","")))
+    case_line(mut out,"task-unknown-railcat",plan_task(tasks,clue("verified","project-a","claude_code","rail-unknown","repo-one","issue-seven","","session-x")))
+    case_line(mut out,"task-branch-only",plan_task(tasks,clue("verified","project-a","claude_code","","","","branch-shared","")))
+    case_line(mut out,"task-session-one",plan_task(tasks,clue("verified","project-a","claude_code","","","","branch-shared","session-x")))
+    case_line(mut out,"task-session-two",plan_task(tasks,clue("verified","project-a","claude_code","","","","branch-shared","session-z")))
+    case_line(mut out,"task-runtime-session",plan_task(tasks,clue("verified","project-a","codex","","","","branch-shared","session-x")))
+    case_line(mut out,"task-project-session",plan_task(tasks,clue("verified","project-b","claude_code","","","","branch-shared","session-x")))
+    case_line(mut out,"task-runtime-unknown",plan_task(tasks,clue("verified","project-a","antigravity","","","","","session-x")))
+    case_line(mut out,"task-partial-issue",plan_task(tasks,clue("verified","project-a","codex","","repo-one","","","")))
+    let ambiguous: Vec<TaskBinding>=[t1.clone(),TaskBinding{project:"project-a",runtime:"codex",task:"task-different",railcat:"rail-one",repository:"repo-other",issue:"issue-other",branch:"branch-other",session:"session-other"}]
+    case_line(mut out,"task-ambiguous",plan_task(ambiguous,clue("verified","project-a","claude_code","rail-one","","","","")))
+    case_line(mut out,"task-mixed",plan_task(tasks,clue("mixed","project-a","claude_code","rail-one","repo-one","issue-seven","branch-shared","session-x")))
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.write_err_bytes("identity preview takes no arguments\n")?
+            return 2
+        }
+        std.sys.Stdio.write_out(fixture_report())?
+        0
+    }
+}
