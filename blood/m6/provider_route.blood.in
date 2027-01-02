@@ -1,0 +1,94 @@
+namespace skillforge_provider
+
+// These supplied labels are synthetic planning facts, not credentials,
+// permission receipts, live provider status or transport instructions.
+pub struct RouteCandidate {
+    pub route: str,
+    pub state: str,
+    pub allowed: bool,
+    pub account_match: bool,
+    pub chat_match: bool,
+    pub retention_match: bool,
+    pub budget_ready: bool,
+    pub price: str,
+    pub paid_approved: bool,
+    pub vendor: str,
+    pub model: str,
+    pub chat: str,
+}
+pub struct RouteContext {
+    pub runtime: str,
+    pub purpose: str,
+    pub phase: str,
+    pub content: str,
+    pub paid_requested: bool,
+    pub bridge_busy: bool,
+    pub prior_vendor: str,
+    pub prior_model: str,
+    pub prior_chat: str,
+}
+pub struct RoutePlan {
+    pub status: str,
+    pub route: str,
+    pub reason: str,
+    pub dispatch: str,
+}
+
+priv fn route_result(status: str, route: str, reason: str) -> RoutePlan {
+    RoutePlan{status:status.clone(),route:route.clone(),reason:reason.clone(),dispatch:"disabled"}
+}
+priv fn route_wait(reason: str) -> RoutePlan {
+    route_result("wait","",reason)
+}
+priv fn route_scope_supplied(c: RouteCandidate) -> bool {
+    c.allowed && c.account_match && c.chat_match && c.retention_match
+}
+priv fn route_distinct_labels(ctx: RouteContext, c: RouteCandidate) -> bool {
+    ctx.prior_vendor!="" && ctx.prior_model!="" && ctx.prior_chat!="" &&
+        c.vendor!="" && c.model!="" && c.chat!="" &&
+        c.vendor!=ctx.prior_vendor && c.model!=ctx.prior_model && c.chat!=ctx.prior_chat
+}
+
+// This is a fixed local decision plan. No route is constructed from supplied
+// labels, no model or account is contacted, and no attempt is executed.
+pub fn provider_route_plan(ctx: RouteContext, supplied: Vec<RouteCandidate>) -> RoutePlan {
+    if ctx.phase=="auth_failed" { return route_wait("auth_failed") }
+    if ctx.phase=="post_send_unknown" { return route_wait("post_send_unknown") }
+    if ctx.phase=="storage_failed" { return route_wait("storage_failed") }
+    if ctx.phase=="pre_send_error" { return route_wait("pre_send_error") }
+    if ctx.phase!="not_sent" { return route_wait("unknown_phase") }
+    if ctx.content!="masked_summary" { return route_wait("masked_summary_required") }
+    if ctx.purpose!="analysis" && ctx.purpose!="cross_review" { return route_wait("unknown_purpose") }
+    if ctx.purpose=="cross_review" && (ctx.prior_vendor=="" || ctx.prior_model=="" || ctx.prior_chat=="") {
+        return route_wait("review_identity_unknown")
+    }
+    let order: Vec<str>=if ctx.runtime=="claude_code" { ["claude","claude_sub"] }
+        else if ctx.runtime=="codex" { ["openai","openai_sub","dastra","usagi_dot"] }
+        else if ctx.runtime=="antigravity" { ["gemini","gemination"] }
+        else { return route_wait("unknown_runtime") }
+    if supplied.len()>16 { return route_wait("candidate_limit") }
+    let blocked_bridge=false
+    for wanted in order {
+        let found: Option<RouteCandidate>=.None
+        for candidate in supplied {
+            if candidate.route!=wanted { continue }
+            if found is .Some(_) { return route_wait("ambiguous_candidate") }
+            found=.Some(candidate.clone())
+        }
+        let .Some(c)=found else { continue }
+        if !route_scope_supplied(c) { continue }
+        // A recorded authentication failure on an eligible in-scope route
+        // remains a user-action wait, never a fallback grant.
+        if c.state=="auth_failed" { return route_wait("auth_failed") }
+        if c.state!="ready" || !c.budget_ready { continue }
+        if c.price!="free" && !(c.price=="paid" && ctx.paid_requested && c.paid_approved) { continue }
+        if ctx.purpose=="cross_review" && !route_distinct_labels(ctx,c) { continue }
+        // A single supplied busy fact covers both shared bridge labels.
+        if (wanted=="dastra" || wanted=="usagi_dot") && ctx.bridge_busy {
+            blocked_bridge=true
+            continue
+        }
+        return route_result("planned",wanted,"eligible_label")
+    }
+    if blocked_bridge { route_wait("bridge_busy") } else { route_wait("no_eligible_route") }
+}
