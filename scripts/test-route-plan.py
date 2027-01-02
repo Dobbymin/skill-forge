@@ -6,6 +6,9 @@ import subprocess
 import sys
 import tempfile
 
+if not __debug__:
+    raise SystemExit('route-plan checks require assertions enabled')
+
 REPO = Path(__file__).resolve().parent.parent
 SOURCES = ('skill-forge','skill-forge-reflect','skill-forge-ruminate','skill-forge-meditate',
            'skill-forge-recall','skill-forge-manage','skill-forge-status')
