@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Bookkeeping for the verify skill: one verification at a time per clone, results bound to a commit.
+#   begin                      take the lock (exit 75: another checkout is verifying)
+#   start <name> <command>     run a process in the background, recorded so that it can be stopped
+#   container <name>           record a container name before `docker run --name <name>`
+#   renew                      extend the lease; do it before every check
+#   end <통과|실패|미실행>      stop everything recorded, record the result, release the lock
+#   skip <reason>              record 해당 없음 for HEAD
+#   gate <commit>              exit 0 only when <commit> is recorded as 통과 or 해당 없음
+# A lock whose lease ran out belongs to a dead session: the next `begin` stops its processes and takes over.
+set -euo pipefail
+lease=${RAILCAT_VERIFY_LEASE:-1200}
+top=$(git rev-parse --show-toplevel)
+state="$(cd "$(git rev-parse --git-common-dir)" && pwd)/railcat-verify"
+lock="$state/lock"
+mkdir -p "$state/results"
+
+die() { echo "verify: $1" >&2; exit "${2:-1}"; }
+now() { date +%s; }
+born() { ps -o lstart= -p "$1" 2>/dev/null || true; }
+clean() { [ -z "$(git -C "$top" status --porcelain --untracked-files=all)" ]; }
+mine() { [ "$(cat "$lock/owner" 2>/dev/null)" = "$top" ]; }
+
+# short critical section around every change of the lock
+mutex() {
+  local i
+  for i in $(seq 100); do
+    if mkdir "$state/mutex" 2>/dev/null; then trap 'rmdir "$state/mutex" 2>/dev/null || true' EXIT; return; fi
+    [ -z "$(find "$state/mutex" -maxdepth 0 -mmin +2 2>/dev/null)" ] || rmdir "$state/mutex" 2>/dev/null || true
+    sleep 0.2
+  done
+  die "could not lock $state/mutex"
+}
+
+stop_all() {
+  local pid start name i
+  if [ -f "$lock/pids" ]; then
+    while IFS='|' read -r pid start; do
+      # the start time guards against a reused process id
+      [ -n "$start" ] && [ "$(born "$pid")" = "$start" ] || continue
+      kill -TERM -- "-$pid" 2>/dev/null || true
+      for i in $(seq 25); do kill -0 -- "-$pid" 2>/dev/null || break; sleep 0.2; done
+      kill -KILL -- "-$pid" 2>/dev/null || true
+    done < "$lock/pids"
+  fi
+  if [ -f "$lock/containers" ]; then
+    while read -r name; do docker rm -f "$name" >/dev/null 2>&1 || true; done < "$lock/containers"
+  fi
+}
+
+need_mine() { mine || die "this checkout does not hold the lock (never taken, or the lease ran out): run begin again"; }
+
+case ${1:-} in
+  begin)
+    clean || die "uncommitted or untracked files: commit, ignore or remove them first, or the app that runs is not the commit that gets merged"
+    mutex
+    if [ -d "$lock" ]; then
+      left=$(( $(cat "$lock/renewed") + lease - $(now) ))
+      if ! mine && [ "$left" -gt 0 ]; then die "busy: $(cat "$lock/owner"), lease ends in ${left}s unless renewed" 75; fi
+      stop_all
+      rm -rf "$lock"
+    fi
+    mkdir "$lock"
+    now > "$lock/renewed"; git rev-parse HEAD > "$lock/commit"; printf '%s\n' "$top" > "$lock/owner"
+    echo "verify: started on $(cat "$lock/commit")" ;;
+  start)
+    [ $# -eq 3 ] || die "usage: start <name> <command>"
+    mutex; need_mine; now > "$lock/renewed"
+    log="$state/$2.log"
+    set -m # own process group, so that child processes stop with it
+    nohup bash -c "$3" > "$log" 2>&1 < /dev/null &
+    pid=$!
+    set +m
+    echo "$pid|$(born "$pid")" >> "$lock/pids"
+    echo "verify: $2 pid $pid, log $log" ;;
+  container)
+    [ $# -eq 2 ] || die "usage: container <name>"
+    mutex; need_mine; now > "$lock/renewed"
+    ! docker container inspect "$2" >/dev/null 2>&1 || die "container $2 already exists and is not from this run"
+    echo "$2" >> "$lock/containers" ;;
+  renew)
+    mutex; need_mine; now > "$lock/renewed" ;;
+  end)
+    case ${2:-} in 통과|실패|미실행) ;; *) die "usage: end <통과|실패|미실행>";; esac
+    mutex; need_mine
+    commit=$(cat "$lock/commit"); result=$2; bad=
+    stop_all
+    [ "$(git rev-parse HEAD)" = "$commit" ] || bad="HEAD moved during the run"
+    clean || bad="files changed during the run"
+    if [ -n "$bad" ] && [ "$result" = 통과 ]; then result=미실행; fi
+    printf '%s\n' "$result" > "$state/results/$commit"
+    rm -rf "$lock"
+    echo "verify: $commit $result"
+    [ -z "$bad" ] || die "$bad: commit and verify again" ;;
+  skip)
+    [ -n "${2:-}" ] || die "usage: skip <reason>"
+    clean || die "uncommitted or untracked files"
+    [ "$(head -n 1 "$state/results/$(git rev-parse HEAD)" 2>/dev/null)" != 실패 ] || die "HEAD is recorded as 실패"
+    printf '해당 없음\n%s\n' "$2" > "$state/results/$(git rev-parse HEAD)" ;;
+  gate)
+    [ -n "${2:-}" ] || die "usage: gate <commit>"
+    result=$(head -n 1 "$state/results/$2" 2>/dev/null || true)
+    case $result in 통과|"해당 없음") echo "verify: $2 $result";; *) die "$2 ${result:-미실행}";; esac ;;
+  *) sed -n '2,11s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac
