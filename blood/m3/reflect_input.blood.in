@@ -170,6 +170,50 @@ priv fn rfi_tool_frame(rec: std.json.Value, msg: std.json.Value, role: str) -> b
     (origin=="" || origin=="tool" || origin=="tool_result") && rfi_only(msg,["role","content"])
 }
 
+// A Markdown fence starts at the physical line head with at most 3 spaces.
+// A preceding non-space (including tab or UTF-8 continuation) is not a head.
+priv fn rfi_fence_head(body: str, lo: u64) -> bool {
+    let at=lo
+    let spaces=0u64
+    while at>0 {
+        if !body.is_char_boundary(at-1) { return false }
+        let c=body[at-1..at]
+        if c=="\n" { return true }
+        if c!=" " || spaces>=3 { return false }
+        spaces=spaces+1
+        at=at-1
+    }
+    true
+}
+
+// Only trailing horizontal whitespace or a physical LF/CRLF/EOF can
+// terminate a closing fence. Inline literal runs never close the context.
+priv fn rfi_fence_tail(body: str, hi: u64) -> bool {
+    let at=hi
+    while at<body.len() {
+        if !body.is_char_boundary(at+1) { return false }
+        let c=body[at..at+1]
+        if c=="\n" { return true }
+        if c=="\r" { return at+1<body.len() && body.is_char_boundary(at+2) && body[at+1..at+2]=="\n" }
+        if c!=" " && c!="\t" { return false }
+        at=at+1
+    }
+    true
+}
+
+// A backtick opener's optional info string may not contain backticks;
+// a bare CR is not silently treated as an alternate physical line break.
+priv fn rfi_fence_info(body: str, hi: u64, kind: str) -> bool {
+    for at in hi..body.len() {
+        if !body.is_char_boundary(at) || !body.is_char_boundary(at+1) { continue }
+        let c=body[at..at+1]
+        if c=="\n" { return true }
+        if c=="\r" { return at+1<body.len() && body.is_char_boundary(at+2) && body[at+1..at+2]=="\n" }
+        if kind=="`" && c=="`" { return false }
+    }
+    true
+}
+
 // Recognized marker contexts must end in the same physical text block.
 // Match both prefixes and complete tokens to reject truncated/malformed
 // recognized tags, not just complete open tags. Never return raw marker text.
@@ -201,12 +245,15 @@ priv fn rfi_balanced(body: str, prefixes: regex.Matcher, complete: regex.Matcher
             }
         } else {
             let kind=if std.text.starts_with(raw,"`") { "`" } else { "~" }
-            if fence=="" { fence=kind; fence_len=raw.len() }
-            else {
-                // Mixed fence syntax or short closing fence is ambiguous.
-                if kind!=fence || raw.len()<fence_len { return false }
+            let head=rfi_fence_head(body,span.lo)
+            if fence=="" {
+                // A triple run outside a physical opener is ambiguous.
+                if !head || !rfi_fence_info(body,span.hi,kind) { return false }
+                fence=kind; fence_len=raw.len()
+            } else if head && kind==fence && raw.len()>=fence_len && rfi_fence_tail(body,span.hi) {
                 fence=""; fence_len=0
             }
+            // Otherwise it is literal content inside the still-open fence.
         }
     }
     depth==0 && fence==""

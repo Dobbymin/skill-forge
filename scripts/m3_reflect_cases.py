@@ -308,6 +308,31 @@ def check(root, path, run):
          "recorded", incident=quote_incident)
     assert receipts(path, incident=quote_incident) == [correction(704)]
 
+    # Markdown fence closes are physical line syntax, not just a second run
+    # somewhere in the text. Test both delimiters and both false-close shapes.
+    fence_controls = []
+    for i, marker in enumerate(("```", "~~~")):
+        for label, malformed in (
+                ("inline fake close", marker + "text\ninline literal " + marker + " not a closing fence"),
+                ("inline fake close at line end", marker + "text\ninline literal " + marker),
+                ("line-start close with trailing text", marker + "text\n" + marker + " trailing text"),
+                ("short closing run", marker + marker[0] + "text\n" + marker),
+                ("mismatched closing run", marker + "text\n" + ("~~~" if i == 0 else "```")),
+                ("inline ambiguous opening outside fence", "inline " + marker + "text\n" + marker)):
+            payload = stream(neutral, row(740, PREDEPLOY), row(741, malformed), row(742, DIRECT))
+            m2_ready(label, payload)
+            call(label, payload, "denied")
+        item = row(750+i, "  " + marker + "text\r\ninline literal " + marker + " not closing\r\n" + marker + " trailing text\r\n" + DIRECT + "\r\n   " + marker + " \t\r\n")
+        fence_controls.append(item)
+        payload = stream(neutral, item)
+        m2_ready("physically balanced fence with info and indentation", payload)
+        call("physical fenced text is quoted", payload, "pending")
+    fence_incident = digest("m3-physical-fence-control")
+    payload = stream(neutral, *fence_controls, row(755, DIRECT))
+    m2_ready("independent direct text after physically balanced fences", payload)
+    call("physical fence does not swallow independent correction", payload, "recorded", incident=fence_incident)
+    assert receipts(path, incident=fence_incident) == [correction(755)]
+
     wrong_role = row(22, DIRECT)
     wrong_role["message"]["role"] = "assistant"
     missing_source = row(23, DIRECT)
