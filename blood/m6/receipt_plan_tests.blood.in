@@ -1,0 +1,156 @@
+namespace skillforge_receipt_preview
+
+pub fn main() -> u8 { 0 }
+
+priv fn rp_transient() -> ReceiptObservation {
+    ReceiptObservation{state:"pre_send_transient",confirmation:"not_checked",local_result:"none",
+        retries_used:.Some(0u64),retry_cap:.Some(2u64),budget_band:"normal",alternative_offered:false}
+}
+priv fn rp_case(obs: ReceiptObservation, decision: str, state: str, reason: str) -> bool {
+    let plan=receipt_plan(obs)
+    plan.decision==decision && plan.proposed_state==state && plan.reason==reason && plan.dispatch=="disabled"
+}
+test "receipt transient ordinary candidate" {
+    let obs=rp_transient()
+    assert rp_case(obs.clone(),"next_tick_candidate","pre_send_transient","supplied_pre_send_transient")
+    obs.retries_used=.Some(1u64)
+    obs.confirmation="confirmed_not_sent"
+    obs.budget_band="reduced"
+    assert rp_case(obs,"next_tick_candidate","pre_send_transient","supplied_pre_send_transient")
+}
+test "receipt retry exhausted and zero cap" {
+    let obs=rp_transient()
+    obs.retries_used=.Some(2u64)
+    assert rp_case(obs.clone(),"hold_limit","pre_send_transient","retry_cap_reached")
+    obs.retries_used=.Some(0u64)
+    obs.retry_cap=.Some(0u64)
+    assert rp_case(obs,"hold_limit","pre_send_transient","retry_cap_reached")
+}
+test "receipt lowered and global cap" {
+    let obs=rp_transient()
+    obs.retries_used=.Some(1u64)
+    obs.retry_cap=.Some(1u64)
+    assert rp_case(obs.clone(),"hold_limit","pre_send_transient","retry_cap_reached")
+    obs.retry_cap=.Some(3u64)
+    assert rp_case(obs.clone(),"next_tick_candidate","pre_send_transient","supplied_pre_send_transient")
+    obs.retries_used=.Some(2u64)
+    assert rp_case(obs,"hold_limit","pre_send_transient","retry_cap_reached")
+}
+test "receipt missing retry inputs" {
+    let obs=rp_transient()
+    obs.retries_used=.None
+    assert rp_case(obs.clone(),"manual_pending","pre_send_transient","retry_count_unknown")
+    obs.retries_used=.Some(0u64)
+    obs.retry_cap=.None
+    assert rp_case(obs,"manual_pending","pre_send_transient","retry_cap_unknown")
+}
+test "receipt budget not eligible" {
+    let obs=rp_transient()
+    for band in ["manual","stop","unknown","unrecognized"] {
+        obs.budget_band=band.clone()
+        obs.alternative_offered=true
+        assert rp_case(obs.clone(),"manual_pending","pre_send_transient","budget_not_eligible")
+    }
+}
+test "receipt uncertain transient not candidate" {
+    let obs=rp_transient()
+    obs.confirmation="unconfirmed"
+    assert rp_case(obs.clone(),"manual_pending","pre_send_transient","inconsistent_observation")
+    obs.confirmation="confirmed_received"
+    assert rp_case(obs.clone(),"manual_pending","pre_send_transient","inconsistent_observation")
+    obs.confirmation="not_checked"
+    obs.local_result="verified"
+    assert rp_case(obs,"manual_pending","pre_send_transient","inconsistent_observation")
+}
+test "receipt user action and rejection" {
+    let obs=rp_transient()
+    obs.alternative_offered=true
+    obs.state="auth_failure"
+    assert rp_case(obs.clone(),"manual_required","auth_failure","user_action_required")
+    obs.state="rejected"
+    assert rp_case(obs,"terminal_rejected","rejected","rejected")
+}
+test "receipt unknown confirmation needed and pending" {
+    let obs=rp_transient()
+    obs.state="sent_unknown"
+    assert rp_case(obs.clone(),"hold_unknown","sent_unknown","confirmation_needed")
+    obs.confirmation="unconfirmed"
+    obs.alternative_offered=true
+    assert rp_case(obs.clone(),"hold_unknown","sent_unknown","confirmation_pending")
+    obs.local_result="verified"
+    assert rp_case(obs.clone(),"hold_unknown","sent_unknown","confirmation_pending")
+    obs.confirmation="unrecognized"
+    obs.retries_used=.None
+    assert rp_case(obs,"hold_unknown","sent_unknown","confirmation_pending")
+}
+test "receipt confirmed not sent review only" {
+    let obs=rp_transient()
+    obs.state="sent_unknown"
+    obs.confirmation="confirmed_not_sent"
+    obs.alternative_offered=true
+    assert rp_case(obs,"hold_unknown","sent_unknown","confirmed_not_sent_review")
+}
+test "receipt confirmed received local proposal" {
+    let obs=rp_transient()
+    obs.state="sent_unknown"
+    obs.confirmation="confirmed_received"
+    obs.local_result="verified"
+    obs.alternative_offered=true
+    assert rp_case(obs.clone(),"local_recovery_proposal","received_unstored","supplied_verified_local_result")
+    obs.local_result="unknown"
+    assert rp_case(obs,"hold_local","received_unstored","local_verification_pending")
+}
+test "receipt confirmed terminal observations" {
+    let obs=rp_transient()
+    obs.state="sent_unknown"
+    obs.confirmation="confirmed_rejected"
+    assert rp_case(obs.clone(),"terminal_rejected","rejected","supplied_confirmed_rejection")
+    obs.confirmation="confirmed_stored"
+    assert rp_case(obs.clone(),"terminal_stored","stored","supplied_confirmed_storage")
+    obs.state="stored"
+    obs.confirmation="not_checked"
+    assert rp_case(obs,"terminal_stored","stored","stored")
+}
+test "receipt unstored needs verification" {
+    let obs=rp_transient()
+    obs.state="received_unstored"
+    obs.alternative_offered=true
+    for local in ["none","unknown","unverified","unrecognized"] {
+        obs.local_result=local.clone()
+        assert rp_case(obs.clone(),"hold_local","received_unstored","local_verification_pending")
+    }
+    obs.local_result="verified"
+    obs.retries_used=.Some(2u64)
+    obs.budget_band="stop"
+    assert rp_case(obs.clone(),"local_recovery_proposal","received_unstored","supplied_verified_local_result")
+    obs.confirmation="confirmed_rejected"
+    assert rp_case(obs.clone(),"hold_local","received_unstored","inconsistent_observation")
+    obs.confirmation="unrecognized"
+    assert rp_case(obs.clone(),"hold_local","received_unstored","inconsistent_observation")
+    obs.confirmation="confirmed_received"
+    assert rp_case(obs,"local_recovery_proposal","received_unstored","supplied_verified_local_result")
+}
+test "receipt repeated inactive plans" {
+    let obs=rp_transient()
+    for repeat in 0..2 {
+        assert rp_case(obs.clone(),"next_tick_candidate","pre_send_transient","supplied_pre_send_transient")
+    }
+    obs.state="sent_unknown"
+    obs.confirmation="unconfirmed"
+    obs.alternative_offered=true
+    for repeat in 0..2 {
+        assert rp_case(obs.clone(),"hold_unknown","sent_unknown","confirmation_pending")
+    }
+    obs.state="received_unstored"
+    obs.confirmation="confirmed_received"
+    obs.local_result="verified"
+    for repeat in 0..2 {
+        assert rp_case(obs.clone(),"local_recovery_proposal","received_unstored","supplied_verified_local_result")
+    }
+}
+test "receipt unknown lifecycle pending" {
+    let obs=rp_transient()
+    obs.state="unrecognized"
+    obs.alternative_offered=true
+    assert rp_case(obs,"manual_pending","unknown","unknown_state")
+}

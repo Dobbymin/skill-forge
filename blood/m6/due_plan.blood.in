@@ -1,0 +1,158 @@
+namespace skillforge_due
+
+// Authored metadata only. No clock access, calendar conversion, permissions,
+// queue storage, lease acquisition, or execution is part of this planner.
+pub struct TickClock {
+    pub confirmed: bool,
+    pub now: Option<u64>,
+    pub previous: Option<u64>,
+}
+pub struct DueSlot {
+    pub project: u64,
+    pub kind: str,
+    pub occurrence: u64,
+    pub due: u64,
+    pub completed: bool,
+}
+pub struct DueGroup {
+    pub project: u64,
+    pub kind: str,
+    pub completion_known: bool,
+    pub last_completed_occurrence: Option<u64>,
+    pub last_completed_due: Option<u64>,
+    pub activity: str,
+    pub lease_until: Option<u64>,
+}
+pub struct DueChoice {
+    pub project: u64,
+    pub kind: str,
+    pub status: str,
+    pub occurrence: Option<u64>,
+    pub due: Option<u64>,
+}
+pub struct DuePlan {
+    pub status: str,
+    pub groups: Vec<DueChoice>,
+}
+
+priv fn due_kind_ok(kind: str) -> bool {
+    kind=="analysis" || kind=="cleanup" || kind=="weekly_report" || kind=="monthly_report"
+}
+priv fn due_same_group(a: DueGroup,b: DueGroup) -> bool {
+    a.project==b.project && a.kind==b.kind
+}
+priv fn due_group_equal(a: DueGroup,b: DueGroup) -> bool {
+    due_same_group(a,b) && a.completion_known==b.completion_known &&
+    a.last_completed_occurrence==b.last_completed_occurrence && a.last_completed_due==b.last_completed_due &&
+    a.activity==b.activity && a.lease_until==b.lease_until
+}
+priv fn due_same_slot(a: DueSlot,b: DueSlot) -> bool {
+    a.project==b.project && a.kind==b.kind && a.occurrence==b.occurrence
+}
+priv fn due_slot_equal(a: DueSlot,b: DueSlot) -> bool {
+    due_same_slot(a,b) && a.due==b.due && a.completed==b.completed
+}
+priv fn due_belongs(s: DueSlot,g: DueGroup) -> bool {
+    s.project==g.project && s.kind==g.kind
+}
+priv fn due_stop(status: str) -> DuePlan {
+    DuePlan{status:status.clone(),groups:[]}
+}
+priv fn due_idle(g: DueGroup,status: str) -> DueChoice {
+    DueChoice{project:g.project,kind:g.kind.clone(),status:status.clone(),occurrence:.None,due:.None}
+}
+
+priv fn due_choose(g: DueGroup,slots: Vec<DueSlot>,now: u64) -> DueChoice {
+    if !g.completion_known { return due_idle(g,"hold_unknown") }
+    let cutoff=g.last_completed_due
+    if g.last_completed_due is .Some(done) {
+        let .Some(occurrence)=g.last_completed_occurrence else { return due_idle(g,"hold_unknown") }
+        if occurrence==0 || done>now { return due_idle(g,"hold_unknown") }
+    } else if g.last_completed_occurrence is .Some(_) { return due_idle(g,"hold_unknown") }
+    if g.activity=="unknown" { return due_idle(g,"hold_unknown") }
+    if g.activity=="active" {
+        let .Some(until)=g.lease_until else { return due_idle(g,"hold_unknown") }
+        // Expiry cannot establish that an active attempt finished or failed.
+        if until<=now { return due_idle(g,"hold_unknown") }
+        return due_idle(g,"inactive")
+    }
+    if g.activity!="idle" || g.lease_until is .Some(_) { return due_idle(g,"hold_unknown") }
+
+    // The supplied completion watermark and explicit completed rows are
+    // exclusion facts only; this function never advances persisted state.
+    for s in slots {
+        if !due_belongs(s,g) { continue }
+        if g.last_completed_occurrence==.Some(s.occurrence) && g.last_completed_due!=.Some(s.due) {
+            return due_idle(g,"hold_unknown")
+        }
+        if !s.completed { continue }
+        if s.due>now { return due_idle(g,"hold_unknown") }
+        if cutoff is .Some(old) { if s.due>old { cutoff=.Some(s.due) } }
+        else { cutoff=.Some(s.due) }
+    }
+    let best: Option<DueSlot>=.None
+    let tied=false
+    for s in slots {
+        if !due_belongs(s,g) || s.completed || s.due>now { continue }
+        if g.last_completed_occurrence==.Some(s.occurrence) { continue }
+        if cutoff is .Some(old) { if s.due<=old { continue } }
+        if best is .Some(prior) {
+            if s.due>prior.due { best=.Some(s.clone()); tied=false }
+            else if s.due==prior.due && s.occurrence!=prior.occurrence { tied=true }
+        } else { best=.Some(s.clone()); tied=false }
+    }
+    if tied { return due_idle(g,"hold_unknown") }
+    let .Some(choice)=best else { return due_idle(g,"inactive") }
+    DueChoice{project:g.project,kind:g.kind.clone(),status:"due_candidate",occurrence:.Some(choice.occurrence),due:.Some(choice.due)}
+}
+
+@derive(Eq, Ord)
+priv struct DueOrder {
+    project: u64,
+    kind: str,
+    index: u64,
+}
+
+// A plan is not a claim, lease, state mutation or permission to run. Equal
+// inputs give equal plans; real once-only execution needs a separate queue.
+pub fn due_plan(clock: TickClock,groups: Vec<DueGroup>,slots: Vec<DueSlot>) -> DuePlan {
+    if !clock.confirmed { return due_stop("inactive") }
+    let .Some(now)=clock.now else { return due_stop("inactive") }
+    let .Some(previous)=clock.previous else { return due_stop("inactive") }
+    if now<previous || groups.len()>256 || slots.len()>512 { return due_stop("hold_unknown") }
+    let facts: Vec<DueGroup>=[]
+    for g in groups {
+        if g.project==0 || !due_kind_ok(g.kind) { return due_stop("hold_unknown") }
+        let repeated=false
+        for old in facts {
+            if due_same_group(old,g) {
+                if !due_group_equal(old,g) { return due_stop("hold_unknown") }
+                repeated=true; break
+            }
+        }
+        if !repeated { facts.push(g.clone()) }
+    }
+    let unique: Vec<DueSlot>=[]
+    for s in slots {
+        if s.project==0 || s.occurrence==0 || !due_kind_ok(s.kind) { return due_stop("hold_unknown") }
+        let scoped=false
+        for g in facts { if due_belongs(s,g) { scoped=true; break } }
+        if !scoped { return due_stop("hold_unknown") }
+        let repeated=false
+        for old in unique {
+            if due_same_slot(old,s) {
+                if !due_slot_equal(old,s) { return due_stop("hold_unknown") }
+                repeated=true; break
+            }
+        }
+        if !repeated { unique.push(s.clone()) }
+    }
+    let ordered: Vec<DueOrder>=[]
+    for i in 0..facts.len() {
+        ordered.push(DueOrder{project:facts[i].project,kind:facts[i].kind.clone(),index:i})
+    }
+    ordered.sort()
+    let choices: Vec<DueChoice>=[]
+    for rank in ordered { choices.push(due_choose(facts[rank.index],unique,now)) }
+    DuePlan{status:"preview",groups:move choices}
+}

@@ -1,0 +1,122 @@
+namespace skillforge_alpha
+
+// Explicitly supplied aggregate observations. No collectors, clocks, IO,
+// session identifiers, persistence, permission decisions or model calls.
+pub struct AlphaPair {
+    pub numerator: Option<u64>,
+    pub denominator: Option<u64>,
+}
+pub struct AlphaRate {
+    pub name: str,
+    pub status: str,
+    pub numerator: Option<u64>,
+    pub denominator: Option<u64>,
+}
+pub struct AlphaUsage {
+    pub task: str,
+    pub tokens: Option<u64>,
+    pub calls: Option<u64>,
+}
+pub struct AlphaConditions {
+    pub fixture: str,
+    pub input_set: str,
+    pub policy: str,
+    pub model: str,
+    pub prompt: str,
+    pub implementation: str,
+}
+pub struct AlphaObservation {
+    pub conditions: AlphaConditions,
+    pub recurrence: AlphaPair,
+    pub recorrection: AlphaPair,
+    pub top5: AlphaPair,
+    pub duplicates: AlphaPair,
+    pub skill_success: AlphaPair,
+    pub rollback: AlphaPair,
+    pub usage: Vec<AlphaUsage>,
+}
+pub struct AlphaReport {
+    pub status: str,
+    pub rates: Vec<AlphaRate>,
+    pub usage: Vec<AlphaUsage>,
+}
+
+pub fn alpha_rate(name: str, pair: AlphaPair) -> AlphaRate {
+    let status="unmeasured"
+    if pair.numerator is .Some(n) {
+        if pair.denominator is .Some(d) {
+            if n>d { status="invalid" }
+            else if d>0 { status="measured" }
+        }
+    }
+    // Keep the exact fraction; no percentage rounding or multiplication overflow.
+    AlphaRate{name:name.clone(),status:status,numerator:pair.numerator,denominator:pair.denominator}
+}
+
+priv fn alpha_id(value: str) -> bool {
+    if value=="" || value.len()>128 || value.len()!=std.text.char_count(value) { return false }
+    for i in 0..value.len() {
+        let c=value[i..i+1]
+        if (c<"0" || c>"9") && (c<"A" || c>"Z") && (c<"a" || c>"z") && c!="_" && c!="-" && c!="." { return false }
+    }
+    true
+}
+priv fn alpha_conditions_ok(c: AlphaConditions) -> bool {
+    alpha_id(c.fixture) && alpha_id(c.input_set) && alpha_id(c.policy) &&
+    alpha_id(c.model) && alpha_id(c.prompt) && alpha_id(c.implementation)
+}
+priv fn alpha_seen(ids: Vec<str>, value: str) -> bool {
+    for id in ids { if id==value { return true } }
+    false
+}
+
+pub fn alpha_measure(obs: AlphaObservation) -> AlphaReport {
+    let rates: Vec<AlphaRate>=[alpha_rate("recurrence",obs.recurrence),alpha_rate("recorrection",obs.recorrection),
+        alpha_rate("top5",obs.top5),alpha_rate("duplicates",obs.duplicates),
+        alpha_rate("skill_success",obs.skill_success),alpha_rate("rollback",obs.rollback)]
+    let status=if alpha_conditions_ok(obs.conditions) { "measured" } else { "invalid" }
+    for rate in rates {
+        if rate.status=="invalid" { status="invalid" }
+        else if rate.status=="unmeasured" && status!="invalid" { status="pending" }
+    }
+    if obs.usage.len()>512 { return AlphaReport{status:"invalid",rates:rates,usage:[]} }
+    if obs.usage.is_empty() && status!="invalid" { status="pending" }
+    let ids: Vec<str>=[]
+    for u in obs.usage {
+        if !alpha_id(u.task) || alpha_seen(ids,u.task) {
+            status="invalid"
+        } else {
+            ids.push(u.task.clone())
+        }
+        if (u.tokens is .None || u.calls is .None) && status!="invalid" { status="pending" }
+    }
+    AlphaReport{status:status,rates:rates,usage:obs.usage.clone()}
+}
+
+// Conditions describe the supplied paired experiment. Implementation names
+// are recorded separately and may differ; all controlled conditions must match.
+// This does not verify that a supplied label or observation is authentic.
+pub fn alpha_compare(left: AlphaObservation, right: AlphaObservation) -> str {
+    let a=left.conditions
+    let b=right.conditions
+    if !alpha_conditions_ok(a) || !alpha_conditions_ok(b) { return "pending" }
+    if a.fixture!=b.fixture || a.input_set!=b.input_set || a.policy!=b.policy ||
+        a.model!=b.model || a.prompt!=b.prompt { return "incomparable" }
+    let l=alpha_measure(left)
+    let r=alpha_measure(right)
+    if l.status=="invalid" || r.status=="invalid" { return "pending" }
+    if l.usage.len()!=r.usage.len() { return "incomparable" }
+    let ids: Vec<str>=[]
+    for u in l.usage { ids.push(u.task.clone()) }
+    for u in r.usage { if !alpha_seen(ids,u.task) { return "incomparable" } }
+    if l.status!="measured" || r.status!="measured" { return "comparable_pending" }
+    "comparable"
+}
+
+// This is only arithmetic over supplied observations. It does not establish
+// whether sessions were independent, approve Shadow, or authorize applying anything.
+pub fn alpha_window(days: Option<u64>, independent_sessions: Option<u64>) -> str {
+    let .Some(d)=days else { return "unmeasured" }
+    let .Some(s)=independent_sessions else { return "unmeasured" }
+    if d>=7 && s>=30 { "threshold_met_not_pass" } else { "pending" }
+}
