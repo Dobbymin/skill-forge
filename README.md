@@ -28,7 +28,7 @@ skill-forge run --project "$PWD" --show-input
 
 출력에서 모델에 보낼 내용의 형식과 범위를 확인합니다. 미리보기는 처리 이력을 반영하지 않아 다음 `run`이 보낼 목록과 다를 수 있습니다. 이미 처리한 세션이 있으면 `run`은 이를 건너뛰고 미리보기에 없던 세션을 보낼 수 있습니다.
 
-`run`과 `run --dry-run`은 세션 외에 가림 처리한 프로젝트 `CLAUDE.md` 일부와 기존 스킬, 후보의 이름과 설명도 모델에 보냅니다. 가림은 완전하지 않으므로 모든 세션과 이 자료의 공유가 허용된 프로젝트에서만 실행합니다.
+`run`과 `run --dry-run`은 세션 외에 가림 처리한 프로젝트 `CLAUDE.md` 일부와 기존 스킬, 후보의 이름과 설명, 증류 프롬프트(`~/.skill-forge/prompts/distill.md`)도 모델에 보냅니다. 증류 프롬프트는 직접 고칠 수 있지만 `--show-input`에는 나오지 않습니다. 가림은 완전하지 않으므로 모든 세션과 이 자료의 공유가 허용된 프로젝트에서만 실행합니다.
 
 ```sh
 skill-forge run --project "$PWD"
@@ -55,11 +55,11 @@ skill-forge promote <name>
 | `skill-forge init` | 현재 Git 저장소를 등록합니다. |
 | `skill-forge run` | 등록한 모든 저장소의 세션을 수집합니다. `--project <경로>`로 하나만 선택합니다. |
 | `skill-forge run --show-input` | 처리 이력과 관계없이 최근 세션의 입력을 출력합니다. 모델을 호출하지 않습니다. |
-| `skill-forge run --dry-run` | 모델에 입력을 보내고 결과를 출력하지만 저장하지 않습니다. |
+| `skill-forge run --dry-run` | 모델에 입력을 보내고 결과를 출력하지만 저장하지 않습니다. 이미 처리한 세션도 다시 보냅니다. |
 | `skill-forge run --auto --project <경로>` | 수집 후 후보를 자동 검사하고 적용하며 미사용 스킬을 보관합니다. |
 | `skill-forge list` | 현재 프로젝트의 후보와 스킬을 보여줍니다. `--all`은 모든 등록 프로젝트를 보여줍니다. |
 | `skill-forge promote <name>` | 근거가 충분한 후보의 내용을 보여주고 승인을 받습니다. |
-| `skill-forge remove <name>` | 관리 중인 후보 또는 스킬을 확인 후 제거합니다. `--kind draft`로 초안을 선택할 수 있습니다. |
+| `skill-forge remove <name>` | 관리 중인 후보 또는 스킬을 확인 후 제거합니다. `--kind draft`로 초안을 선택할 수 있습니다. 원본 세션, 처리 기록, 이전 버전과 보관한 스킬은 남습니다. |
 
 `run --model <모델>`로 기본 Sonnet을 바꿀 수 있습니다. `--include-user-context`는 사용자 스킬과 `CLAUDE.md`를 입력에 포함합니다. `--plugin-root <경로>`는 명시한 플러그인의 스킬 정보를 포함하며 여러 번 지정할 수 있습니다.
 
@@ -73,7 +73,9 @@ skill-forge run --auto --project "$PWD"
 
 `--auto`는 `--project`가 필요하며 `--dry-run`, `--show-input`과 함께 쓸 수 없습니다. 모델 검사를 통과한 후보를 사람 승인 없이 설치합니다. 모델 검사는 잘못된 규칙이나 악성 지시를 모두 막지 못하므로 설치된 스킬을 확인해야 합니다.
 
-자동 검사는 수집과 별도로 모델을 호출하며 `--show-input`에 나오지 않는 내용도 보냅니다. 후보와 설치된 스킬의 본문, 가림 처리한 `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/CLAUDE.md`, `.claude/rules/`와 여기서 `@경로`로 가져온 저장소 안 파일의 전문이 포함됩니다. 비공개 지침이 있으면 `--auto`를 쓰지 마세요.
+자동 검사는 수집과 별도로 모델을 호출하며 `--show-input`에 나오지 않는 내용도 보냅니다. 후보와 바꾸기 전 본문, 설치된 다른 스킬의 본문, 가림 처리한 `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/CLAUDE.md`, `.claude/rules/`와 여기서 `@경로`로 가져온 저장소 안 파일의 전문이 포함됩니다. 비공개 지침이 있으면 `--auto`를 쓰지 마세요.
+
+일부 세션의 수집이 실패해 명령이 오류로 끝나도 기존 후보의 설치와 스킬 보관은 진행됩니다. 오류가 나면 `skill-forge list`로 바뀐 내용을 확인하세요. 검사에서 거절된 후보의 본문도 보관됩니다.
 
 설치하거나 고친 지 14일이 지났고 최근 14일 Claude Code 호출 기록이 없는 스킬은 보관 대상입니다. 직접 `promote`한 스킬도 포함하며 Codex 사용은 세지 않습니다. 기록을 읽지 못하거나 최근 14일 기록이 하나도 없으면 보관하지 않습니다. 보관한 스킬을 되돌리는 명령은 없습니다.
 
