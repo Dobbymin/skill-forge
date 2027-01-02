@@ -1,0 +1,176 @@
+namespace skillforge_identity
+
+// Synthetic labels supplied by a caller. None is a path, a discovered
+// repository, or a newly generated UUID. This planner never registers anything.
+pub struct IdentityBinding {
+    pub project: str,
+    pub root: str,
+    pub common: str,
+    pub remote: str,
+}
+pub struct IdentityObservation {
+    pub state: str,
+    pub root: str,
+    pub common: str,
+    pub remote: str,
+    pub local_id: str,
+    pub fork: bool,
+    pub clone_choice: str,
+    pub confirmed_project: str,
+}
+pub struct IdentityPlan {
+    pub status: str,
+    pub key: str,
+    pub reason: str,
+}
+
+priv fn id_has(values: Vec<str>, value: str) -> bool {
+    for v in values { if v==value { return true } }
+    false
+}
+priv fn id_plan(status: str, key: str, reason: str) -> IdentityPlan {
+    IdentityPlan{status:status.clone(),key:key.clone(),reason:reason.clone()}
+}
+priv fn id_pending(reason: str) -> IdentityPlan { id_plan("pending","",reason) }
+priv fn id_ambiguous(reason: str) -> IdentityPlan { id_plan("ambiguous","",reason) }
+
+pub fn plan_identity(known: Vec<IdentityBinding>, o: IdentityObservation) -> IdentityPlan {
+    if o.state!="verified" && o.state!="moved" { return id_pending("observation") }
+    if o.root=="" || o.common=="" { return id_pending("missing_identity") }
+    if o.clone_choice!="none" && o.clone_choice!="same" && o.clone_choice!="separate" {
+        return id_pending("confirmation")
+    }
+    let common_ids: Vec<str>=[]
+    let root_ids: Vec<str>=[]
+    let remote_ids: Vec<str>=[]
+    let ids: Vec<str>=[]
+    let changed_root=false
+    for b in known {
+        if b.project=="" || b.root=="" || b.common=="" { return id_pending("incomplete_binding") }
+        if !id_has(ids,b.project) { ids.push(b.project.clone()) }
+        if b.common==o.common && !id_has(common_ids,b.project) { common_ids.push(b.project.clone()) }
+        if b.root==o.root {
+            if !id_has(root_ids,b.project) { root_ids.push(b.project.clone()) }
+            if b.common!=o.common { changed_root=true }
+        }
+        if o.remote!="" && b.remote==o.remote && !id_has(remote_ids,b.project) {
+            remote_ids.push(b.project.clone())
+        }
+    }
+    if common_ids.len()>1 || root_ids.len()>1 { return id_ambiguous("conflicting_binding") }
+    // Distinguish contradictory known identities from an otherwise
+    // unconfirmed move before either observation can select a project.
+    if !common_ids.is_empty() && !root_ids.is_empty() && common_ids[0]!=root_ids[0] {
+        return id_ambiguous("conflicting_binding")
+    }
+    if o.local_id!="" && ((!common_ids.is_empty() && common_ids[0]!=o.local_id) ||
+                          (!root_ids.is_empty() && root_ids[0]!=o.local_id)) {
+        return id_ambiguous("conflicting_binding")
+    }
+    if o.state=="moved" {
+        let p=o.confirmed_project.clone()
+        if p=="" || o.local_id!=p || !id_has(ids,p) || o.fork || o.clone_choice!="none" {
+            return id_pending("move_confirmation")
+        }
+        if (!common_ids.is_empty() && common_ids[0]!=p) || (!root_ids.is_empty() && root_ids[0]!=p) {
+            return id_ambiguous("conflicting_binding")
+        }
+        return id_plan("mapped",p,"confirmed_move")
+    }
+    // A supplied separate-fork observation contradicts an existing root or
+    // common identity. Do not resolve the contradictory facts by choosing
+    // either the old mapping or a new identity.
+    if o.fork && (!common_ids.is_empty() || !root_ids.is_empty()) { return id_ambiguous("conflicting_binding") }
+    if changed_root { return id_pending("move_confirmation") }
+    if !common_ids.is_empty() {
+        let p=common_ids[0].clone()
+        if o.clone_choice=="separate" ||
+           (o.clone_choice=="same" && o.confirmed_project!=p) ||
+           (o.clone_choice=="none" && o.confirmed_project!="") {
+            return id_pending("confirmation")
+        }
+        return id_plan("mapped",p,"verified_common")
+    }
+    if !root_ids.is_empty() { return id_pending("move_confirmation") }
+    if o.local_id=="" { return id_pending("missing_identity") }
+    let reused=id_has(ids,o.local_id)
+    if o.fork {
+        if o.clone_choice!="none" || o.confirmed_project!="" || reused { return id_pending("fork_identity") }
+        return id_plan("new_identity_required",o.local_id,"fork")
+    }
+    if !remote_ids.is_empty() {
+        if o.clone_choice=="none" { return id_ambiguous("same_remote") }
+        if o.clone_choice=="separate" {
+            if reused || o.confirmed_project!="" { return id_pending("confirmation") }
+            return id_plan("new_identity_required",o.local_id,"confirmed_separate")
+        }
+        let p=o.confirmed_project.clone()
+        if !id_has(remote_ids,p) || (reused && o.local_id!=p) { return id_pending("confirmation") }
+        return id_plan("mapped",p,"confirmed_clone")
+    }
+    if reused || o.clone_choice!="none" || o.confirmed_project!="" { return id_pending("confirmation") }
+    id_plan("new_identity_required",o.local_id,if o.remote=="" { "local_only" } else { "new_remote" })
+}
+
+// Railcat and repository/issue identifiers are project-level correspondences.
+// Session IDs are evidence only within their concrete project and runtime.
+pub struct TaskBinding {
+    pub project: str,
+    pub runtime: str,
+    pub task: str,
+    pub railcat: str,
+    pub repository: str,
+    pub issue: str,
+    pub branch: str,
+    pub session: str,
+}
+pub struct TaskObservation {
+    pub state: str,
+    pub project: str,
+    pub runtime: str,
+    pub railcat: str,
+    pub repository: str,
+    pub issue: str,
+    pub branch: str,
+    pub session: str,
+}
+
+pub fn plan_task(known: Vec<TaskBinding>, o: TaskObservation) -> IdentityPlan {
+    if o.state!="verified" || o.project=="" || o.runtime=="" { return id_pending("observation") }
+    let rails: Vec<str>=[]
+    let issues: Vec<str>=[]
+    let sessions: Vec<str>=[]
+    for b in known {
+        if b.project!=o.project { continue }
+        let rail=o.railcat!="" && b.railcat==o.railcat
+        let issue=o.repository!="" && o.issue!="" && b.repository==o.repository && b.issue==o.issue
+        let session=o.session!="" && b.runtime==o.runtime && b.session==o.session
+        if !(rail || issue || session) { continue }
+        if b.task=="" { return id_pending("incomplete_binding") }
+        if rail && !id_has(rails,b.task) { rails.push(b.task.clone()) }
+        if issue && !id_has(issues,b.task) { issues.push(b.task.clone()) }
+        if session && !id_has(sessions,b.task) { sessions.push(b.task.clone()) }
+    }
+    if rails.len()>1 || issues.len()>1 || sessions.len()>1 { return id_ambiguous("conflicting_task") }
+    let key=""
+    let reason=""
+    if o.railcat!="" {
+        if rails.is_empty() { return id_pending("railcat_unconfirmed") }
+        key=rails[0].clone()
+        reason="railcat"
+    } else if o.repository!="" && o.issue!="" {
+        if issues.is_empty() { return id_pending("issue_unconfirmed") }
+        key=issues[0].clone()
+        reason="repository_issue"
+    } else if !sessions.is_empty() {
+        key=sessions[0].clone()
+        reason="session"
+    } else {
+        if o.repository!="" || o.issue!="" { return id_pending("issue_unconfirmed") }
+        if o.branch!="" { return id_pending("branch_hint_only") }
+        return id_pending("task_unconfirmed")
+    }
+    if (!rails.is_empty() && rails[0]!=key) || (!issues.is_empty() && issues[0]!=key) ||
+       (!sessions.is_empty() && sessions[0]!=key) { return id_ambiguous("conflicting_task") }
+    id_plan("mapped",key,reason)
+}
