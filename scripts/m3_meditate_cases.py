@@ -168,28 +168,63 @@ def check(root, path, run):
         db.execute('INSERT INTO evidence_archive VALUES(?,?)',(ident('c-arch'),NOW))
         item('c-create','procedure',pointed=False,refs=('c-z','c-bad','c-a','c-arch','c-future'))
         item('c-review','skill',refs=(proof('c-good'),(proof('c-unknown'),'for',0,'ordinary')))
+        suppressed = proof('c-s-ban',reflect=True)
+        item('c-suppressed','procedure',refs=(suppressed,proof('c-s-good')))
+        db.execute('INSERT INTO suppression VALUES(?,?,?,?,?,?,?,?,?,?)',
+                   (ident('c-suppression'),'project',P,RT,'event',digest(ident('v-'+suppressed)),
+                    'incorrect_event',NOW,None,None))
         item('d-b','skill',same='draft-pair',refs=(proof('d-b-proof'),))
         item('d-a','skill',same='draft-pair',refs=(proof('d-a-proof'),))
+        item('d-c-identical','skill',same='draft-pair',refs=('d-a-proof',))
+        item('d-d-repeat','skill',same='draft-pair',refs=('d-b-proof',))
+        item('d-e-partial','skill',same='draft-pair',refs=('d-a-proof','d-b-proof',proof('d-e-new')))
         item('k-target','skill',state='active',same='cross-kind-digest',refs=(proof('k-old-a'),proof('k-old-b')))
         item('k-create','procedure',same='cross-kind-digest',refs=(proof('k-proof'),))
         item('m-review','skill',refs=(proof('m-model-proof'),),fact_origin='model')
         p_old, p_other = proof('p-old'), proof('p-other')
         item('p-active','skill',state='active',refs=(p_old,p_other))
+        db.execute('INSERT INTO version VALUES(?,?,?,?,?,?,?,?,?)',
+                   (ident('p-active'),2,'m342-absent/p-active-v2.md',digest('p-active-v2'),
+                    'synthetic update','fixture','pass','fixture',3))
+        for n in ('p-current-a','p-current-b','p-current-c'):
+            ref=proof(n, observed=822*86400)
+            db.execute('INSERT INTO support VALUES(?,?,?,?)',(ident('p-active'),2,ident(ref),'for'))
+            db.execute('INSERT INTO support_fact VALUES(?,?,?,?,?,?,?,?)',
+                       (ident('p-active'),2,ident(ref),'user','ordinary',1,1,1))
+        db.execute('UPDATE item SET state=?,current_version=? WHERE id=?',('active',2,ident('p-active')))
+        db.executemany('INSERT INTO state_history VALUES(?,?,?,?,?,?,?)',(
+            (ident('p-active'),2,1,'active','superseded',821,'replacement'),
+            (ident('p-active'),3,2,'superseded','candidate',822,'restore'),
+            (ident('p-active'),4,2,'candidate','active',823,'eligible')))
         item('p-patch','skill',refs=(p_old,proof('p-new-z'),proof('p-new-a')))
         relation('p-active','p-patch')
+        item('p-review-old','skill',refs=(p_old,))
+        relation('p-active','p-review-old')
         item('s-active','skill',state='active',same='same-active-skill',refs=(proof('s-old-a'),proof('s-old-b')))
         item('s-skip','skill',same='same-active-skill',refs=(proof('s-new'),))
+        item('s-skip-b','skill',same='same-active-skill',refs=(proof('s-new-b'),))
+        relation('s-active','s-skip-b')
+        item('s-z-different','skill',same='same-active-skill',refs=(proof('s-different-proof'),))
+        relation('p-active','s-z-different')
         item('v-review','skill',version=False)
         item('w-review','skill',verdict='fail',refs=(proof('w-valid'),))
         item('x-shared','skill',runtime='shared',state='active',refs=(proof('x-old-a'),proof('x-old-b')))
         item('x-review','skill',refs=(proof('x-proof'),))
         relation('x-shared','x-review')
+        item('s-z-incompatible','skill',same='same-active-skill',refs=(proof('s-incompatible-proof'),))
+        relation('x-shared','s-z-incompatible')
         item('z-review','skill',refs=(proof('z-good'),(proof('z-against'),'against',1,'ordinary')))
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
     want = expected(
         ('duplicate','d-a','d-b',()),
+        ('duplicate','d-a','d-c-identical',()),
+        ('duplicate','d-a','d-d-repeat',()),
+        ('duplicate','d-a','d-e-partial',()),
         ('duplicate','dup-a','dup-b',()),
         ('duplicate','s-active','s-skip',()),
+        ('duplicate','s-active','s-skip-b',()),
+        ('duplicate','s-active','s-z-different',()),
+        ('duplicate','s-active','s-z-incompatible',()),
         ('conflict','conflict-a','conflict-b',()),
         ('stale','stale-c',None,()),
         ('stale','stale-f',None,()),
@@ -198,12 +233,20 @@ def check(root, path, run):
         ('unlinked','unlinked',None,('unlinked',)),
         ('create','c-create',None,('c-a','c-z')),
         ('review','c-review',None,('c-good',)),
+        ('review','c-suppressed',None,('c-s-good',)),
         ('create','d-a',None,('d-a-proof',)),
         ('reinforce','d-b','d-a',('d-b-proof',)),
+        ('review','d-c-identical',None,()),
+        ('review','d-d-repeat',None,()),
+        ('reinforce','d-e-partial','d-a',('d-e-new',)),
         ('create','k-create',None,('k-proof',)),
         ('review','m-review',None,()),
         ('patch','p-patch','p-active',('p-new-a','p-new-z')),
+        ('review','p-review-old',None,('p-old',)),
         ('skip','s-skip','s-active',('s-new',)),
+        ('skip','s-skip-b','s-active',('s-new-b',)),
+        ('review','s-z-different',None,('s-different-proof',)),
+        ('review','s-z-incompatible',None,('s-incompatible-proof',)),
         ('review','v-review',None,()),
         ('review','w-review',None,('w-valid',)),
         ('review','x-review',None,('x-proof',)),
