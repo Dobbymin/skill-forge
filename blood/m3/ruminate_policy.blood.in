@@ -1,0 +1,52 @@
+namespace skillforge
+
+// Pure selection policy. No inventory, body, database, recipient, or model I/O.
+// Consent, history, and authorization are caller gates, not inferred from age.
+pub fn ruminate_age(entry: RuminateEntry, now_ns: i64, mode: str) -> bool {
+    let age = std.i64.checked_sub(now_ns, entry.modified_ns) ?? -1
+    if age < 0 { return false }
+    if mode == "recent" {
+        return age >= 21_600_000_000_000i64 && age <= 604_800_000_000_000i64
+    }
+    mode == "initial30" && age <= 2_592_000_000_000_000i64
+}
+
+@derive(Eq, Ord)
+priv struct RuminateRank {
+    reverse_time: i64,
+    bucket: str,
+    source: str,
+    index: u64,
+}
+
+// Rank the whole inventory, never just the first ten manifest rows. PathBuf
+// compares components: e.g. bucket "a" precedes "a-1". The common root and
+// '.jsonl' suffix are fixed; the filename stem is a canonical fixed-width UUID.
+pub fn ruminate_order(entries: Vec<RuminateEntry>) -> Vec<RuminateEntry> {
+    let ranks: Vec<RuminateRank> = []
+    for i in 0..entries.len() {
+        // -1 - x reverses all i64 values without negating i64::MIN.
+        ranks.push(RuminateRank { reverse_time: -1i64 - entries[i].modified_ns,
+            bucket: entries[i].bucket.clone(), source: entries[i].source.clone(), index: i })
+    }
+    ranks.sort()
+    let out: Vec<RuminateEntry> = []
+    for rank in ranks { out.push(entries[rank.index].clone()) }
+    move out
+}
+
+// The caller rejects malformed counters. Also fail closed here so a negative
+// counter can never create extra slots. Only accepted candidates consume them.
+pub fn ruminate_budget(cap: i64, used: i64) -> u64 {
+    if cap <= 0 || used < 0 { return 0 }
+    let effective = if cap > 10 { 10i64 } else { cap }
+    if used >= effective { return 0 }
+    (effective - used).to_u64()
+}
+
+// cap is the effective DAILY capacity, not today's remaining slots. A zero
+// capacity yields the report's zero/unknown sentinel, not a completion date.
+pub fn ruminate_days(estimated: u64, cap: u64) -> u64 {
+    if estimated == 0 || cap == 0 { return 0 }
+    1u64 + (estimated - 1u64) / cap
+}

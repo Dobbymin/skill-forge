@@ -3,9 +3,11 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import re
 import runpy
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -52,12 +54,85 @@ def check_reflect_process_validator():
             raise AssertionError("reflect negative-test checker accepted a false result")
 
 
+def ruminate_process_output(result, expected_code):
+    assert expected_code in (0, 1, 4), "invalid expected planner status"
+    assert result.returncode == expected_code, "unexpected planner exit status"
+    if expected_code:
+        assert result.stdout == b"", "failed planner emitted stdout"
+        assert result.stderr == REFLECT_ERRORS[expected_code], "unexpected planner diagnostic"
+        return ""
+    assert result.stderr == b"", "unexpected planner stderr"
+    if result.stdout in (b"pending", b"denied"):
+        return result.stdout.decode("ascii")
+    assert len(result.stdout) <= 65536 and result.stdout.isascii(), "unexpected planner bytes"
+    rows = result.stdout.split(b"\n")
+    assert 8 <= len(rows) <= 18 and rows[0] == b"ruminate/1", "unexpected planner header"
+    assert rows[1] in (b"mode\trecent", b"mode\tinitial30"), "unexpected planner mode"
+    assert rows[2] == b"recipient\tclaude_code", "unexpected planner recipient"
+    assert rows[3] in (b"consent\tyes", b"consent\tno"), "unexpected planner consent"
+    nat = rb"(?:0|[1-9][0-9]{0,19})"
+    assert re.fullmatch(rb"budget\t"+nat+rb"\t"+nat+rb"\t"+nat,rows[4]), "unexpected planner budget"
+    assert re.fullmatch(rb"estimate\t"+nat+rb"\t"+nat,rows[5]), "unexpected planner estimate"
+    assert rows[6] in (b"status\tready",b"status\tpending_consent",b"status\tbudget_exhausted"), "unexpected planner state"
+    uuid = rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    for row in rows[7:-1]:
+        assert rows[6] == b"status\tready", "nonready planner emitted candidate"
+        assert re.fullmatch(rb"candidate\t"+uuid+rb"\t[0-9a-f]{64}\t[0-9a-f]{64}\t"+nat+
+                            rb"\t"+nat+rb"\t(?:known|new)\t(?:reflected|unreflected)",row), "unexpected planner candidate"
+    assert re.fullmatch(rb"counts"+(rb"\t"+nat)*5,rows[-1]), "unexpected planner counts"
+    return result.stdout.decode("ascii")
+
+
+
+def check_ruminate_process_validator():
+    def fake(rc, stdout, stderr):
+        return subprocess.CompletedProcess(["synthetic-planner-validator"], rc, stdout, stderr)
+    valid = (b"ruminate/1\nmode\trecent\nrecipient\tclaude_code\nconsent\tno"
+             b"\nbudget\t10\t0\t10\nestimate\t0\t0\nstatus\tready\ncounts\t0\t0\t0\t0\t0")
+    assert ruminate_process_output(fake(0,valid,b""),0) == valid.decode("ascii")
+    for code, diagnostic in REFLECT_ERRORS.items():
+        assert ruminate_process_output(fake(code,b"",diagnostic),code) == ""
+    cases = ((1,fake(-9,b"",b"")),(1,fake(2,b"",b"")),
+             (1,fake(1,b"SYNTHETIC_RAW",REFLECT_ERRORS[1])),
+             (0,fake(0,valid+b"\nSYNTHETIC_RAW",b"")),
+             (0,fake(0,valid,b"SYNTHETIC_RAW")),
+             (0,fake(0,valid.replace(b"claude_code",b"SYNTHETIC_RAW"),b"")),
+             (0,fake(0,b"SYNTHETIC_RAW",b"")))
+    for expected, result in cases:
+        try:
+            ruminate_process_output(result,expected)
+        except AssertionError as error:
+            assert "SYNTHETIC_RAW" not in str(error)
+        else:
+            raise AssertionError("planner checker accepted a false result")
+
+
+def ruminate_process_run(root, env, args, payload, expected_code):
+    # Ten real Git-verified candidates can exceed the old single-session 10s
+    # harness cap on Mac/Linux. Retain a bounded process-group cleanup.
+    with subprocess.Popen([root / "skillforge", *args], cwd=root, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as proc:
+        try:
+            out, err = proc.communicate(payload, timeout=60)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+            raise AssertionError("planner timed out at bounded integration limit") from None
+    return ruminate_process_output(subprocess.CompletedProcess(args, proc.returncode, out, err), expected_code)
+
+
+
 def build(root):
     source = REPO / "blood"
     for name, target in (("model.blood.in", "model.blood"), ("driver.blood.in", "main.blood"),
                          ("activation.blood.in", "activation.blood"), ("lifecycle.blood.in", "lifecycle.blood"), ("security.blood.in", "security.blood"), ("graph.blood.in", "graph.blood"), ("suppression.blood.in", "suppression.blood"), ("impact.blood.in", "impact.blood"), ("schema.sql", "schema.sql")):
         shutil.copyfile(source / "m2" / name, root / target)
-    for name in ("reflect_input", "reflect_classify", "reflect_store", "reflect"):
+    for name in ("reflect_input", "reflect_classify", "reflect_store", "reflect",
+                 "ruminate_input", "ruminate_policy", "ruminate_identity", "ruminate"):
         shutil.copyfile(source / "m3" / (name + ".blood.in"), root / (name + ".blood"))
     schema = root / "schema.sql"
     schema.write_bytes(schema.read_bytes() + (source / "m3" / "reflect.sql").read_bytes())
@@ -589,10 +664,15 @@ def check_security(root, path, run):
 
 def check(root):
     check_reflect_process_validator()
+    check_ruminate_process_validator()
     build(root)
     env = {"HOME": str(root), "PATH": os.defpath}
 
     def run(*args, okay=True, code=None, input=None):
+        if args[0] == "ruminate-plan":
+            expected = (0 if okay else 1) if code is None else code
+            assert (expected == 0) == okay, "inconsistent planner expectation"
+            return ruminate_process_run(root, env, args, input, expected)
         result = subprocess.run([root / "skillforge", *args], cwd=root, env=env,
                                 input=input, capture_output=True, timeout=10)
         if args[0] == "reflect":
@@ -753,6 +833,7 @@ def check(root):
     check_security(root, path, run)
     runpy.run_path(str(REPO / "scripts" / "m2_impact_cases.py"))["check"](root, path, run)
     runpy.run_path(str(REPO / "scripts" / "m3_reflect_cases.py"))["check"](root, path, run)
+    runpy.run_path(str(REPO / "scripts" / "m3_ruminate_cases.py"))["check"](root, path, run)
     # Existing source and version file stay untouched. Incomplete schema rejects reads.
     with closing(sqlite3.connect(path)) as db:
         db.execute("DROP TRIGGER support_project_insert")

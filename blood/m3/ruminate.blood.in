@@ -1,0 +1,306 @@
+namespace skillforge
+
+priv struct RmpPick {
+    entry: RuminateEntry,
+    start: u64,
+    known: bool,
+    reflected: bool,
+}
+
+priv struct RmpDraft {
+    status: str,
+    estimated: u64,
+    completed: u64,
+    rejected: u64,
+    read_errors: u64,
+    suppressed: u64,
+    pending: u64,
+    picks: Vec<RmpPick>,
+}
+
+priv fn rmp_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind==.File && b.kind==.File && a.nlink==1 && b.nlink==1 &&
+    a.dev==b.dev && a.inode==b.inode && a.inode_hi==b.inode_hi &&
+    a.len==b.len && a.modified.ns==b.modified.ns && a.changed.ns==b.changed.ns
+}
+
+// Only these two fixed controls, never a CLI- or manifest-selected path.
+priv fn rmp_control(name: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    if name!="m2.fixture" && name!="schema.sql" { return .None }
+    let named: Option<std.sys.Stat> = try std.sys.Fs.lstat(name)
+    let .Some(before)=named else { return .None }
+    if before.kind!=.File || before.nlink!=1 || before.len>limit { return .None }
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(name,.ReadNonBlockNoFollow)
+    let .Some(fd)=opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let pinned: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    let .Some(first)=pinned else { return .None }
+    if !rmp_same_file(before,first) { return .None }
+    let bytes=match try std.sys.Fs.read_regular_bounded_fd(fd,limit) {
+        .Ok(value) => value,
+        .Err(_) => { return .None },
+    }
+    let decoded: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    let .Some(value)=decoded else { return .None }
+    let last_fd: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    let last_name: Option<std.sys.Stat> = try std.sys.Fs.lstat(name)
+    let .Some(last)=last_fd else { return .None }
+    let .Some(visible)=last_name else { return .None }
+    if value.len()!=before.len || !rmp_same_file(first,last) || !rmp_same_file(first,visible) { return .None }
+    .Some(value)
+}
+
+// Same 0700, owner-created root as the existing synthetic M2 harness. On
+// macOS it passes the resolved /private/tmp path, never the /tmp symlink.
+priv fn rmp_fixture(home: str) -> bool needs { std.sys.Fs } {
+    if home.len()>4096 { return false }
+    let p=std.text.split(home,"/")
+    let leaf=if p.len()==3 && p[0]=="" && p[1]=="tmp" { p[2].clone() }
+        else if p.len()==4 && p[0]=="" && p[1]=="private" && p[2]=="tmp" { p[3].clone() }
+        else { return false }
+    if !std.text.starts_with(leaf,"forge-m2-") || leaf.len()<=9 { return false }
+    let .Some(named)=security_dir(home) else { return false }
+    let here: Option<std.sys.Stat> = try std.sys.Fs.lstat(".")
+    let .Some(cwd)=here else { return false }
+    if !security_stat_same(named,cwd) || named.inode_hi!=cwd.inode_hi || (cwd.mode & 511)!=448 { return false }
+    for file in ["m2.sqlite","schema.sql"] {
+        let value: Option<std.sys.Stat> = try std.sys.Fs.lstat(file)
+        let .Some(st)=value else { return false }
+        if st.kind!=.File || st.nlink!=1 { return false }
+    }
+    for file in ["m2.sqlite-wal","m2.sqlite-shm","m2.sqlite-journal"] {
+        let value: Option<std.sys.Stat> = try std.sys.Fs.lstat(file)
+        if value is .Some(st) { if st.kind!=.File || st.nlink!=1 { return false } }
+    }
+    rmp_control("m2.fixture",13)==.Some("synthetic M2\n")
+}
+
+priv fn rmp_below(path: str, root: str) -> bool {
+    path.len()<=4096 && std.text.starts_with(path,"$root/") &&
+    !std.text.ends_with(path,"/") && std.text.split(path,"\0").len()==1 &&
+    std.text.split(path,"\n").len()==1 && std.text.split(path,"\r").len()==1 &&
+    std.text.split(path,"//").len()==1 && std.text.split("$path/","/./").len()==1 &&
+    std.text.split("$path/","/../").len()==1
+}
+
+priv fn rmp_scope(mut db: bsqlite.Database, project: str, runtime: str, context: str,
+        now_s: i64, home: str) -> SecurityResult needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    if !reflect_input_uuid(project) || runtime!="claude_code" { return .Denied }
+    let who: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now_s)]
+    if db.query_params("SELECT 1 FROM project p JOIN registration_binding b ON b.project_id=p.id WHERE p.id=?1 AND p.registered_at<=?2",who.view_of())?.len()!=1 { return .Denied }
+    if !security_allowed(mut db,project,runtime,"collect","local",context,now_s)? { return .Pending }
+    let binding=security_binding(mut db,project)?
+    let root=m2_text(binding,0,0)?
+    let common=m2_text(binding,0,1)?
+    if !rmp_below(root,home) || !rmp_below(common,home) { return .Denied }
+    if security_dir(root) is .None { return .Denied }
+    if !security_bound_common(binding,common)? { return .Denied }
+    let git: Option<std.sys.Stat> = try std.sys.Fs.lstat("$root/.git")
+    let .Some(marker)=git else { return .Denied }
+    if marker.kind!=.Dir && !(marker.kind==.File && marker.nlink==1) { return .Denied }
+    if !security_revalidate(binding)? { return .Denied }
+    .Ready
+}
+
+priv fn ruminate_preflight(mut db: bsqlite.Database, project: str, runtime: str, context: str,
+        mode: str, consent: str, now_ns: i64, cap: i64, used: i64, recipient: str, home: str)
+        -> SecurityResult needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    if (mode!="recent" && mode!="initial30") || (consent!="yes" && consent!="no") ||
+       now_ns<0 || cap<0 || used<0 || context.len()>4096 || std.text.split(context,"\0").len()!=1 ||
+       !rmp_fixture(home) { fail bsqlite.Error.Usage }
+    // Display category, not a provider route or permission to transmit.
+    if recipient!="claude_code" { return .Denied }
+    rmp_scope(mut db,project,runtime,context,now_ns/1000000000,home)?
+}
+
+// A malformed record must not even nominate a Git probe outside the fixture.
+// The registered root and its actual Git-listed worktrees are an upper bound;
+// security_collect still independently checks all CWD identities/membership.
+priv fn rmp_cwds(input: str, source: str, home: str, root: str) -> bool
+        needs { std.sys.Process } {
+    let .Some(frames)=rfi_frames(input,source) else { return false }
+    let cmd=std.sys.argv_command(["/usr/bin/git","-C",root.clone(),"worktree","list","--porcelain"])
+    cmd.stdout=std.sys.Stream.Capture
+    cmd.stderr=std.sys.Stream.Capture
+    cmd.env=.Some(["PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"])
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output)=result else { return false }
+    if output.stdout.len()>262144 { return false }
+    let roots: Vec<str>=[]
+    for line in std.text.split(output.stdout,"\n") {
+        if !std.text.starts_with(line,"worktree ") || line.len()<=9 { continue }
+        let path=line[9..line.len()]
+        if !rmp_below(path,home) { continue }
+        if roots.len()>=256 { return false }
+        roots.push(path.clone())
+    }
+    if !sj_seen(roots,root) { return false }
+    for rec in frames {
+        if sj_true(rec,"isMeta") || sj_true(rec,"isSidechain") { continue }
+        let typ=sj_text(rec,"type","")
+        if typ!="user" && typ!="assistant" { continue }
+        let cwd=sj_text(rec,"cwd","")
+        if cwd=="" { continue }
+        if !rmp_below(cwd,home) || std.text.split("$cwd/","/.git/").len()!=1 { return false }
+        let allowed=false
+        for top in roots {
+            if cwd==top || rmp_below(cwd,top) { allowed=true; break }
+        }
+        if !allowed { return false }
+    }
+    true
+}
+
+priv fn rmp_start(input: str, start: u64) -> bool {
+    if start>=input.len() || !input.is_char_boundary(start) { return false }
+    if start!=0 {
+        let after_lf=input.is_char_boundary(start-1) && input[start-1..start]=="\n"
+        let on_lf=input.is_char_boundary(start+1) && input[start..start+1]=="\n"
+        let on_crlf=start+2<=input.len() && input.is_char_boundary(start+2) && input[start..start+2]=="\r\n"
+        if !after_lf && !on_lf && !on_crlf { return false }
+    }
+    std.text.trim(input[start..input.len()])!=""
+}
+
+priv fn rmp_inspect(mut db: bsqlite.Database, project: str, runtime: str, context: str,
+        now_s: i64, home: str, root: str, entry: RuminateEntry, start: u64)
+        -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let input=match ruminate_read(entry) {
+        .Ready { input } => input,
+        .Rejected => { return "rejected" },
+        .ReadError => { return "read_error" },
+    }
+    if input.len()!=entry.length { return "read_error" }
+    let result=if !rmp_start(input,start) || !rmp_cwds(input,entry.source,home,root) ||
+                  !(reflect_input(input,entry.source) is .Some(_)) { "rejected" }
+        else {
+            match security_collect(mut db,project,runtime,context,now_s,input,home)? {
+                .Ready => "eligible",
+                .Denied => "rejected",
+                .Pending => "pending",
+                .Proposal => "pending",
+            }
+        }
+    if !ruminate_stable(entry) { return "read_error" }
+    result
+}
+
+priv fn rmp_snapshot(mut db: bsqlite.Database, mut watch: bsqlite.Database, project: str,
+        runtime: str, context: str, mode: str, consent: str, now_ns: i64, cap: i64,
+        used: i64, recipient: str, home: str, manifest: str) -> RmpDraft
+        needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let now_s=now_ns/1000000000
+    let remaining=ruminate_budget(cap,used)
+    let state=if mode=="initial30" && consent=="no" { "pending_consent" }
+              else if remaining==0 { "budget_exhausted" } else { "ready" }
+    let draft=RmpDraft{status:state.clone(),estimated:0,completed:0,rejected:0,read_errors:0,
+                       suppressed:0,pending:0,picks:[]}
+    let gate=ruminate_preflight(mut db,project,runtime,context,mode,consent,now_ns,cap,used,recipient,home)?
+    if !(gate is .Ready) { draft.status=reflect_not_ready(gate); return draft }
+    let .Some(inventory)=ruminate_inventory(manifest,project,runtime) else { draft.status="denied"; return draft }
+    draft.rejected=inventory.rejected
+    draft.read_errors=inventory.read_errors
+    let root=m2_text(security_binding(mut db,project)?,0,0)?
+    let ordered=ruminate_order(inventory.entries)
+    for entry in ordered {
+        if !ruminate_age(entry,now_ns,mode) { continue }
+        let h=ruminate_history(mut db,project,runtime,entry,now_s)?
+        if h.status=="completed" { draft.completed=draft.completed+1; continue }
+        if h.status=="rejected" { draft.rejected=draft.rejected+1; continue }
+        if h.status=="suppressed" { draft.suppressed=draft.suppressed+1; continue }
+        if h.status!="eligible" { draft.pending=draft.pending+1; continue }
+        // Metadata-only upper bound, not a claim that an unread body was valid.
+        draft.estimated=draft.estimated+1
+        if state!="ready" || draft.picks.len()>=remaining { continue }
+        // The history snapshot can outlive a WAL writer. Check current collection
+        // authority separately immediately before opening the next fixture leaf.
+        let live=rmp_scope(mut watch,project,runtime,context,now_s,home)?
+        if !(live is .Ready) { draft.status=reflect_not_ready(live); return draft }
+        let result=rmp_inspect(mut db,project,runtime,context,now_s,home,root,entry,h.start)?
+        if result=="read_error" { draft.read_errors=draft.read_errors+1; continue }
+        if result=="rejected" { draft.rejected=draft.rejected+1; continue }
+        if result!="eligible" { draft.pending=draft.pending+1; continue }
+        if !reflect_input_uuid(entry.source) || !graph_hex64(entry.task) || !graph_hex64(entry.incident) {
+            draft.status="denied"; return draft
+        }
+        draft.picks.push(RmpPick{entry:entry.clone(),start:h.start,known:h.event_known,reflected:h.already_reflected})
+    }
+    draft
+}
+
+priv fn rmp_report(draft: RmpDraft, mode: str, consent: str, cap: i64, used: i64,
+        recipient: str) -> str needs { std.sys.Fs } {
+    let effective=ruminate_budget(cap,0)
+    let remaining=ruminate_budget(cap,used)
+    let days=ruminate_days(draft.estimated,effective)
+    let out="ruminate/1\nmode\t$mode\nrecipient\t$recipient\nconsent\t$consent"
+    out.push("\nbudget\t$effective\t$used\t$remaining\nestimate\t${draft.estimated}\t$days\nstatus\t${draft.status}")
+    let errors=draft.read_errors
+    let seen: Vec<str>=[]
+    for pick in draft.picks {
+        if !ruminate_stable(pick.entry) { errors=errors+1; continue }
+        let e=pick.entry
+        let key="${e.task}:${e.incident}"
+        // "known" includes an earlier emitted row for the same pair. "reflected"
+        // means an actual prior receipt for this source, never a planned write.
+        let event=if pick.known || sj_seen(seen,key) { "known" } else { "new" }
+        let receipt=if pick.reflected { "reflected" } else { "unreflected" }
+        out.push("\ncandidate\t${e.source}\t${e.task}\t${e.incident}\t${pick.start}\t${e.length}\t$event\t$receipt")
+        seen.push(key)
+    }
+    out.push("\ncounts\t${draft.completed}\t${draft.rejected}\t$errors\t${draft.suppressed}\t${draft.pending}")
+    out
+}
+
+priv fn rmp_wal_stamp() -> str needs { std.sys.Fs } {
+    let value: Option<std.sys.Stat> = try std.sys.Fs.lstat("m2.sqlite-wal")
+    let .Some(st)=value else { return "absent" }
+    if st.kind!=.File || st.nlink!=1 { return "unsafe" }
+    "${st.dev}:${st.inode_hi}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}"
+}
+
+priv fn rmp_recheck_picks(mut db: bsqlite.Database, draft: RmpDraft, project: str, runtime: str,
+        context: str, mode: str, consent: str, now_ns: i64, cap: i64, used: i64,
+        recipient: str, home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let gate=ruminate_preflight(mut db,project,runtime,context,mode,consent,now_ns,cap,used,recipient,home)?
+    if !(gate is .Ready) { return reflect_not_ready(gate) }
+    for pick in draft.picks {
+        let h=ruminate_history(mut db,project,runtime,pick.entry,now_ns/1000000000)?
+        if h.status!="eligible" || h.start!=pick.start || h.event_known!=pick.known || h.already_reflected!=pick.reflected {
+            return "pending"
+        }
+    }
+    "ready"
+}
+
+// History and estimates come from the original read snapshot. Fresh scoped
+// pick/permission revalidation and fixed DB/WAL file stamps conservatively
+// invalidate a stale proposal. Neither handle queues or changes data.
+pub fn memory_ruminate(mut db: bsqlite.Database, project: str, runtime: str, context: str,
+        mode: str, consent: str, now_ns: i64, cap: i64, used: i64, recipient: str,
+        home: str, manifest: str) -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let first=ruminate_preflight(mut db,project,runtime,context,mode,consent,now_ns,cap,used,recipient,home)?
+    if !(first is .Ready) { return reflect_not_ready(first) }
+    if manifest.len()>4194304 { return "denied" }
+    let wal=rmp_wal_stamp()
+    if wal=="unsafe" { return "pending" }
+    let watch=bsqlite.Database.open("m2.sqlite")?
+    defer bsqlite.Database.close(move watch)
+    let _=db.exec("BEGIN DEFERRED")?
+    let draft=match try rmp_snapshot(mut db,mut watch,project,runtime,context,mode,consent,now_ns,cap,used,recipient,home,manifest) {
+        .Ok(value) => { let _=db.exec("ROLLBACK")?; value },
+        .Err(error) => { let _=db.exec("ROLLBACK")?; fail error },
+    }
+    if draft.status=="pending" || draft.status=="denied" { return draft.status.clone() }
+    let _=watch.exec("BEGIN DEFERRED")?
+    let recheck=match try rmp_recheck_picks(mut watch,draft.clone(),project,runtime,context,mode,consent,now_ns,cap,used,recipient,home) {
+        .Ok(value) => { let _=watch.exec("ROLLBACK")?; value },
+        .Err(error) => { let _=watch.exec("ROLLBACK")?; fail error },
+    }
+    if recheck!="ready" { return recheck }
+    let output=rmp_report(draft,mode,consent,cap,used,recipient)
+    let last=ruminate_preflight(mut watch,project,runtime,context,mode,consent,now_ns,cap,used,recipient,home)?
+    if !(last is .Ready) { return reflect_not_ready(last) }
+    if rmp_wal_stamp()!=wal { return "pending" }
+    output
+}

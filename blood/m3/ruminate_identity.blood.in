@@ -1,0 +1,100 @@
+namespace skillforge
+
+pub struct RuminateHistory {
+    pub status: str,
+    pub start: u64,
+    pub event_known: bool,
+    pub already_reflected: bool,
+}
+
+priv fn ruminate_history_stop(status: str, start: u64) -> RuminateHistory {
+    RuminateHistory {
+        status: status.clone(), start: start, event_known: false, already_reflected: false,
+    }
+}
+
+priv fn ruminate_history_offset(raw: str) -> Option<u64> {
+    if raw.len()!=20 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(value)=parsed else { return .None }
+    if memory_offset(value)!=raw { return .None }
+    .Some(value)
+}
+
+// Caller has authenticated the host project/runtime, revalidated its binding
+// and checked the exact collection context in this same deferred read snapshot.
+// A missing scoped session is not an invitation to search another runtime.
+pub fn ruminate_history(mut db: bsqlite.Database, project: str, runtime: str,
+        entry: RuminateEntry, now_s: i64) -> RuminateHistory
+        needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now_s<0 || !reflect_input_uuid(project) || !memory_runtime(runtime) {
+        return ruminate_history_stop("pending",0)
+    }
+    if !reflect_input_uuid(entry.source) || !graph_hex64(entry.task) || !graph_hex64(entry.incident) {
+        return ruminate_history_stop("rejected",0)
+    }
+    let owner: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now_s)]
+    if db.query_params("SELECT 1 FROM project p JOIN registration_binding b ON b.project_id=p.id WHERE p.id=?1 AND p.registered_at<=?2",owner.view_of())?.len()!=1 {
+        return ruminate_history_stop("pending",0)
+    }
+
+    let who: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),
+        bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.text(entry.source)]
+    // result is unconstrained TEXT in M2; project only a fixed disposition.
+    let saved=db.query_params("SELECT CASE WHEN length(s.offset)=20 AND instr(s.offset,char(0))=0 THEN s.offset ELSE '' END,CASE WHEN s.result IN ('rejected','invalid') THEN 2 WHEN s.result IN ('done','completed') THEN 1 ELSE 0 END FROM session s WHERE s.project_id=?1 AND s.runtime=?2 AND s.source_id=?3 LIMIT 2",who.view_of())?
+    if saved.len()>1 { fail bsqlite.Error.Corrupt }
+    let tracked=!saved.is_empty()
+    let start=0u64
+    if tracked {
+        let disposition=m2_int(saved,0,1)?
+        let .Some(value)=ruminate_history_offset(m2_text(saved,0,0)?) else {
+            if disposition==2 { return ruminate_history_stop("rejected",0) }
+            return ruminate_history_stop("pending",0)
+        }
+        start=value
+        if disposition==2 { return ruminate_history_stop("rejected",start) }
+        if disposition!=1 { return ruminate_history_stop("pending",start) }
+        // A truncated file does not reset a persisted checkpoint to zero.
+        if start>=entry.length { return ruminate_history_stop("completed",start) }
+    }
+
+    // The host supplies incident as the opaque M2 event suppression key.
+    // Reuse the snapshot helper, not the wrapper that opens a transaction.
+    let rule=match try suppression_check_snapshot(mut db,project,runtime,"event",entry.incident,now_s,.None) {
+        .Ok(value) => value,
+        .Err(.Usage) => { return ruminate_history_stop("pending",start) },
+        .Err(error) => { fail error },
+    }
+    if rule!="allow" { return ruminate_history_stop("suppressed",start) }
+
+    // An event row alone has no runtime. Every probe therefore starts at
+    // evidence bound to BOTH its own project/event and its own project/session.
+    // No proof ID, summary, candidate text, or foreign scope reaches the plan.
+    let joins="FROM event v JOIN evidence e ON e.event_id=v.id AND e.project_id=v.project_id JOIN session s ON s.id=e.session_id AND s.project_id=e.project_id"
+    let scope="v.project_id=?1 AND s.runtime=?2 AND v.task_key=?3 AND v.incident_key=?4"
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),
+        bsqlite.OwnedVal.text(entry.task),bsqlite.OwnedVal.text(entry.incident)]
+    if !db.query_params("SELECT 1 $joins LEFT JOIN evidence_invalid x ON x.evidence_id=e.id WHERE $scope AND (x.evidence_id IS NOT NULL OR s.result IN ('rejected','invalid')) LIMIT 1",key.view_of())?.is_empty() {
+        return ruminate_history_stop("rejected",start)
+    }
+
+    key.push(bsqlite.OwnedVal.Int(now_s))
+    if !db.query_params("SELECT 1 $joins WHERE $scope AND e.observed_at>?5 LIMIT 1",key.view_of())?.is_empty() {
+        return ruminate_history_stop("pending",start)
+    }
+    let known=!db.query_params("SELECT 1 $joins WHERE $scope AND e.observed_at<=?5 LIMIT 1",key.view_of())?.is_empty()
+    let reflected=false
+    if known && tracked {
+        key.push(bsqlite.OwnedVal.text(entry.source))
+        let exact="$scope AND e.observed_at<=?5 AND s.source_id=?6"
+        // Retention is not a user rejection. Do not resurrect this source's
+        // archived proof; an archived peer alone still identifies one incident.
+        if !db.query_params("SELECT 1 $joins JOIN evidence_archive a ON a.evidence_id=e.id WHERE $exact LIMIT 1",key.view_of())?.is_empty() {
+            return ruminate_history_stop("pending",start)
+        }
+        reflected=!db.query_params("SELECT 1 $joins JOIN reflect_candidate r ON r.evidence_id=e.id WHERE $exact LIMIT 1",key.view_of())?.is_empty()
+    }
+    RuminateHistory {
+        status: "eligible", start: start, event_known: known, already_reflected: reflected,
+    }
+}
