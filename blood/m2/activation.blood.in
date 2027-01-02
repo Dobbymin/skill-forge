@@ -116,19 +116,32 @@ priv fn m2_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool fails { bsqlit
     n == 1
 }
 
-priv fn memory_collect_votes(mut db: bsqlite.Database, item: str, number: i64) -> Option<Vec<MemoryVote>> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number)]
+priv fn memory_collect_votes_scoped(mut db: bsqlite.Database, item: str, number: i64, excluded: Option<str>, project: str, runtime: str) -> Option<Vec<MemoryVote>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scoped = project != ""
+    if scoped != (runtime != "") || (scoped && !memory_runtime(runtime)) { fail bsqlite.Error.Usage }
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number)]
+    let excluded_value: bsqlite.OwnedVal = if excluded is .Some(id) { bsqlite.OwnedVal.text(id) } else { .Null }
+    let q: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number),excluded_value]
     let history: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item)]
-    // Managed items have exact activation history. Legacy isolated fixture
-    // versions without any such history retain the conservative M2 rule.
     let managed = !db.query_params("SELECT seq FROM state_history WHERE item_id=? LIMIT 1",history.view_of())?.is_empty()
-    let prior = if managed {
-        db.query_params("SELECT DISTINCT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN state_history h ON h.item_id=s.item_id AND h.version=s.number WHERE s.item_id=? AND s.number<? AND h.to_state='active' AND s.polarity='for'", params.view_of())?
-    } else {
-        db.query_params("SELECT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN version v ON v.item_id=s.item_id AND v.number=s.number WHERE s.item_id=? AND s.number<? AND v.verdict='pass' AND s.polarity='for'", params.view_of())?
+    let old_join = if managed { "JOIN state_history h ON h.item_id=s.item_id AND h.version=s.number AND h.to_state='active'" } else { "JOIN version v ON v.item_id=s.item_id AND v.number=s.number AND v.verdict='pass'" }
+    let join = if scoped { "JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id" } else { "" }
+    let old_scope = if scoped { "AND e.project_id=?3 AND z.runtime=?4 LIMIT 4097" } else { "" }
+    let new_scope = if scoped { "AND e.project_id=?4 AND z.runtime=?5 LIMIT 513" } else { "" }
+    if scoped {
+        p.push(bsqlite.OwnedVal.text(project)); p.push(bsqlite.OwnedVal.text(runtime))
+        q.push(bsqlite.OwnedVal.text(project)); q.push(bsqlite.OwnedVal.text(runtime))
     }
-    let rows = db.query_params("SELECT e.project_id,e.session_id,e.event_id,s.polarity,f.origin,f.category,f.verified,f.identity_known,f.generalized FROM support s JOIN evidence e ON e.id=s.evidence_id LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id WHERE s.item_id=? AND s.number=? AND x.evidence_id IS NULL", params.view_of())?
-    if rows.len() > 512 { return .None }
+    // Deleting a source must not make a vote consumed by an old activation fresh.
+    let prior=db.query_params("SELECT DISTINCT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id $join $old_join WHERE s.item_id=?1 AND s.number<?2 AND s.polarity='for' $old_scope",p.view_of())?
+    if scoped && prior.len()>4096 { fail bsqlite.Error.Usage }
+    let rows=db.query_params("SELECT e.project_id,e.session_id,e.event_id,s.polarity,f.origin,f.category,f.verified,f.identity_known,f.generalized FROM support s JOIN evidence e ON e.id=s.evidence_id $join LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id WHERE s.item_id=?1 AND s.number=?2 AND x.evidence_id IS NULL AND (?3 IS NULL OR s.evidence_id!=?3) $new_scope",q.view_of())?
+    if rows.len() > 512 {
+        // A bounded impact projection must not convert overflow into a
+        // definitive disable or rollback proposal. Defer the entire plan.
+        if scoped { fail bsqlite.Error.Usage }
+        return .None
+    }
     let votes: Vec<MemoryVote> = []
     for i in 0..rows.len() {
         let .Some(origin) = rows.cell(i,4) else { fail bsqlite.Error.Corrupt }
@@ -154,6 +167,14 @@ priv fn memory_collect_votes(mut db: bsqlite.Database, item: str, number: i64) -
         })
     }
     .Some(votes)
+}
+
+priv fn memory_collect_votes_excluding(mut db: bsqlite.Database, item: str, number: i64, excluded: Option<str>) -> Option<Vec<MemoryVote>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    memory_collect_votes_scoped(mut db,item,number,excluded,"","")?
+}
+
+priv fn memory_collect_votes(mut db: bsqlite.Database, item: str, number: i64) -> Option<Vec<MemoryVote>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    memory_collect_votes_excluding(mut db,item,number,.None)?
 }
 
 // This evaluates only the selected version and returns a decision, never

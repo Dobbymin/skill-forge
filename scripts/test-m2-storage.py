@@ -3,6 +3,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import sqlite3
@@ -17,7 +18,7 @@ DIGEST = hashlib.sha256(b"fixture body").hexdigest()
 def build(root):
     source = REPO / "blood"
     for name, target in (("model.blood.in", "model.blood"), ("driver.blood.in", "main.blood"),
-                         ("activation.blood.in", "activation.blood"), ("lifecycle.blood.in", "lifecycle.blood"), ("security.blood.in", "security.blood"), ("schema.sql", "schema.sql")):
+                         ("activation.blood.in", "activation.blood"), ("lifecycle.blood.in", "lifecycle.blood"), ("security.blood.in", "security.blood"), ("graph.blood.in", "graph.blood"), ("suppression.blood.in", "suppression.blood"), ("impact.blood.in", "impact.blood"), ("schema.sql", "schema.sql")):
         shutil.copyfile(source / "m2" / name, root / target)
     for name in ("session.blood", "redact.blood"):
         shutil.copyfile(source / name, root / name)
@@ -704,6 +705,7 @@ def check(root):
     check_activation(path, run)
     check_lifecycle(path, run)
     check_security(root, path, run)
+    runpy.run_path(str(REPO / "scripts" / "m2_impact_cases.py"))["check"](root, path, run)
     # Existing source and version file stay untouched. Incomplete schema rejects reads.
     with closing(sqlite3.connect(path)) as db:
         db.execute("DROP TRIGGER support_project_insert")
