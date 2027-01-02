@@ -1,0 +1,331 @@
+namespace skillforge
+
+pub enum SecurityResult {
+    Ready,
+    Pending,
+    Denied,
+    Proposal,
+}
+
+// Reject path aliases (including symlinked ancestors) instead of following them.
+// Callers must supply a canonical absolute Git worktree path.
+priv fn security_dir(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if !std.text.starts_with(path,"/") || path == "/" || std.text.ends_with(path,"/") ||
+       std.text.split(path,"\0").len()!=1 || std.text.split(path,"//").len()!=1 { return .None }
+    let prefix = ""
+    let parts = std.text.split(path,"/")
+    for i in 1..parts.len() {
+        let part = parts[i]
+        if part == "" || part == "." || part == ".." { return .None }
+        prefix.push("/$part")
+        let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(prefix)
+        let .Some(st) = info else { return .None }
+        if st.kind != .Dir { return .None }
+    }
+    let last: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if last is .Some(st) { if st.kind == .Dir { return .Some(st) } }
+    .None
+}
+
+priv fn security_stat_same(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == .Dir && b.kind == .Dir && a.dev == b.dev && a.inode == b.inode
+}
+
+// Registration records the filesystem identity, not only a caller-supplied path.
+// Approval is a trusted host decision, never a bit parsed from session content.
+pub fn security_register(mut db: bsqlite.Database, project: str, root: str, now: i64, approved: bool) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    if !approved || now < 0 { return false }
+    let .Some(before) = security_dir(root) else { return false }
+    let .Some(top) = sj_git(root,"--show-toplevel") else { return false }
+    if top != root { return false }
+    let .Some(common) = sj_git(root,"--git-common-dir") else { return false }
+    let .Some(common_before) = security_dir(common) else { return false }
+    let .Some(top_again) = sj_git(root,"--show-toplevel") else { return false }
+    let .Some(common_again) = sj_git(root,"--git-common-dir") else { return false }
+    if top_again != root || common_again != common || !security_listed(root,root) { return false }
+    let .Some(after) = security_dir(root) else { return false }
+    if !security_stat_same(before,after) { return false }
+    let .Some(common_after) = security_dir(common) else { return false }
+    if !security_stat_same(common_before,common_after) { return false }
+    db.transaction_immediate() { mut connection =>
+        memory_register_project(mut connection,project,common,now)?
+        let args: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(root),
+            bsqlite.OwnedVal.text("${before.dev}"),bsqlite.OwnedVal.text("${before.inode}"),
+            bsqlite.OwnedVal.text("${common_before.dev}"),bsqlite.OwnedVal.text("${common_before.inode}"),
+        ]
+        let _ = connection.exec_params("INSERT INTO registration_binding VALUES(?,?,?,?,?,?)",args.view_of())?
+        true
+    }?
+}
+
+priv fn security_binding(mut db: bsqlite.Database, project: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project)]
+    let rows = db.query_params("SELECT b.root,p.common_dir,b.root_dev,b.root_inode,b.common_dev,b.common_inode FROM registration_binding b JOIN project p ON p.id=b.project_id WHERE b.project_id=?",args.view_of())?
+    if rows.len()!=1 { fail bsqlite.Error.NotFound }
+    rows
+}
+
+priv fn security_bound_common(binding: bsqlite.RowSet, path: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if path != m2_text(binding,0,1)? { return false }
+    let .Some(st) = security_dir(path) else { return false }
+    "${st.dev}" == m2_text(binding,0,4)? && "${st.inode}" == m2_text(binding,0,5)?
+}
+
+// Git can resolve a copied linked worktree's .git file to the same common
+// directory. Require membership in Git's actual worktree registry as well.
+priv fn security_listed(root: str, top: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if std.text.split(top,"\n").len()!=1 || std.text.split(top,"\r").len()!=1 { return false }
+    let .Some(before)=security_dir(top) else { return false }
+    let marker: Option<std.sys.Stat> = try std.sys.Fs.lstat("$top/.git")
+    let .Some(git)=marker else { return false }
+    if git.kind!=.Dir && git.kind!=.File { return false }
+    let cmd=std.sys.argv_command(["/usr/bin/git","-C",root.clone(),"worktree","list","--porcelain"])
+    cmd.stdout=std.sys.Stream.Capture
+    cmd.env=.Some(["PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"])
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output)=result else { return false }
+    let found=false
+    for line in std.text.split(output.stdout,"\n") {
+        if line=="worktree $top" { found=true; break }
+    }
+    let .Some(after)=security_dir(top) else { return false }
+    found && security_stat_same(before,after)
+}
+
+priv fn security_cwd(binding: bsqlite.RowSet, cwd: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let .Some(top)=sj_git(cwd,"--show-toplevel") else { return false }
+    if cwd!=top && !std.text.starts_with(cwd,"$top/") { return false }
+    let .Some(common)=sj_git(cwd,"--git-common-dir") else { return false }
+    security_bound_common(binding,common)? && security_listed(m2_text(binding,0,0)?,top)
+}
+
+priv fn security_revalidate(binding: bsqlite.RowSet) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let root=m2_text(binding,0,0)?
+    let .Some(before) = security_dir(root) else { return false }
+    if "${before.dev}" != m2_text(binding,0,2)? || "${before.inode}" != m2_text(binding,0,3)? { return false }
+    let .Some(top) = sj_git(root,"--show-toplevel") else { return false }
+    let .Some(common) = sj_git(root,"--git-common-dir") else { return false }
+    let .Some(after) = security_dir(root) else { return false }
+    top==root && security_stat_same(before,after) && security_bound_common(binding,common)? && security_listed(root,root)
+}
+
+priv fn security_action_name(action: str) -> bool {
+    action=="collect" || action=="transmit" || action=="share" || action=="permanent"
+}
+
+pub fn security_grant(mut db: bsqlite.Database, id: str, project: str, runtime: str, action: str, target: str, context: str, now: i64, expires: Option<i64>, approved: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !approved || now < 0 || !memory_runtime(runtime) || !security_action_name(action) || id=="" || target=="" { return false }
+    if action=="collect" && target!="local" { return false }
+    let mode = if expires is .Some { "temporary" } else { "standing" }
+    if mode=="temporary" && (context=="" || (action!="collect" && action!="transmit")) { return false }
+    if mode=="standing" && context!="" { return false }
+    if expires is .Some(t) { if t<=now { return false } }
+    let end: bsqlite.OwnedVal = if expires is .Some(t) { bsqlite.OwnedVal.Int(t) } else { .Null }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.text(action),bsqlite.OwnedVal.text(target),bsqlite.OwnedVal.text(context),bsqlite.OwnedVal.text(mode),bsqlite.OwnedVal.Int(now),end]
+    let _ = db.exec_params("INSERT INTO permission_grant VALUES(?,?,?,?,?,?,?,?,?)",args.view_of())?
+    true
+}
+
+pub fn security_revoke(mut db: bsqlite.Database, project: str, id: str, now: i64, approved: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !approved || now < 0 { return false }
+    db.transaction_immediate() { mut connection =>
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(project)]
+        if connection.query_params("SELECT id FROM permission_grant WHERE id=? AND project_id=?",args.view_of())?.len()!=1 { return false }
+        let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+        if !connection.query_params("SELECT grant_id FROM permission_revoke WHERE grant_id=?",key.view_of())?.is_empty() { return false }
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.Int(now)]
+        let _ = connection.exec_params("INSERT INTO permission_revoke VALUES(?,?)",params.view_of())?
+        true
+    }?
+}
+
+pub fn security_allowed(mut db: bsqlite.Database, project: str, runtime: str, action: str, target: str, context: str, now: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now<0 || !memory_runtime(runtime) || !security_action_name(action) || target=="" { return false }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.text(action),bsqlite.OwnedVal.text(target),bsqlite.OwnedVal.text(context),bsqlite.OwnedVal.Int(now)]
+    !db.query_params("SELECT g.id FROM permission_grant g LEFT JOIN permission_revoke r ON r.grant_id=g.id WHERE g.project_id=?1 AND g.runtime=?2 AND g.action=?3 AND g.target=?4 AND g.granted_at<=?6 AND r.grant_id IS NULL AND (g.mode='standing' OR (g.mode='temporary' AND g.context=?5 AND g.expires_at>?6))",args.view_of())?.is_empty()
+}
+
+priv struct ScopeSnapshot {
+    path: str,
+    dev: str,
+    inode: str,
+}
+
+// No source file is ever opened by this isolated adapter. Supplied JSONL is
+// validated before and after extraction; only its decision leaves the function.
+pub fn security_collect(mut db: bsqlite.Database, project: str, runtime: str, context: str, now: i64, input: str, home: str) -> SecurityResult needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    if !security_allowed(mut db,project,runtime,"collect","local",context,now)? { return .Pending }
+    if input.len()>4194304 { return .Denied }
+    let binding=security_binding(mut db,project)?
+    if !security_revalidate(binding)? { return .Denied }
+    let root=m2_text(binding,0,0)?
+    let snapshots: Vec<ScopeSnapshot> = []
+    let owner=false
+    let whitespace: Option<regex.Matcher> = try regex.Matcher.compile("\\A\\p{White_Space}+\\z",regex.CompileOptions{budget:.Runtime})
+    let .Some(blank)=whitespace else { return .Pending }
+    for line in std.text.split(input,"\n") {
+        if sj_blank(line,blank) { continue }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+        let .Some(rec)=parsed else { return .Denied }
+        if !sj_headers(rec) { return .Denied }
+        if sj_true(rec,"isMeta") || sj_true(rec,"isSidechain") { continue }
+        let kind=sj_text(rec,"type","")
+        if kind!="user" && kind!="assistant" { continue }
+        let value=rec.get("cwd") ?? .Null
+        if value.as_str() is .Some(cwd) {
+            let already=false
+            for snapshot in snapshots { if snapshot.path==cwd { already=true; break } }
+            if already { continue }
+            if snapshots.len()>=512 { return .Pending }
+            let .Some(st)=security_dir(cwd) else { return .Denied }
+            if !security_cwd(binding,cwd)? { return .Denied }
+            let .Some(after)=security_dir(cwd) else { return .Denied }
+            if !security_stat_same(st,after) { return .Denied }
+            snapshots.push(ScopeSnapshot{path:cwd.clone(),dev:"${st.dev}",inode:"${st.inode}"})
+            owner=true
+        }
+        if !owner { return .Denied }
+    }
+    if !owner { return .Denied }
+    // M0's extractor also validates records, but its redacted transcript is
+    // discarded in memory, never returned or persisted by this v2 boundary.
+    let transcript: Option<Option<str>> = try session_transcript(["--session",root.clone()],input,home)
+    if !(transcript is .Some(.Some(_))) { return .Denied }
+    for snapshot in snapshots {
+        let .Some(st)=security_dir(snapshot.path) else { return .Denied }
+        if "${st.dev}"!=snapshot.dev || "${st.inode}"!=snapshot.inode { return .Denied }
+        if !security_cwd(binding,snapshot.path)? { return .Denied }
+        let .Some(after)=security_dir(snapshot.path) else { return .Denied }
+        if !security_stat_same(st,after) { return .Denied }
+    }
+    if !security_revalidate(binding)? { return .Denied }
+    .Ready
+}
+
+// Only a previously authorized and verified recipient/action may become ready.
+// No sending, sharing, or file update is performed by this policy function.
+pub fn security_prepare_action(mut db: bsqlite.Database, project: str, runtime: str, action: str, target: str, context: str, now: i64, verified: bool) -> SecurityResult needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    if action!="transmit" && action!="share" && action!="permanent" { return .Denied }
+    if !verified || !security_allowed(mut db,project,runtime,action,target,context,now)? { return .Pending }
+    let binding=security_binding(mut db,project)?
+    if !security_revalidate(binding)? { return .Denied }
+    if action=="permanent" {
+        // External or protected targets are proposal only, even with a generic
+        // permanent-change permission. Ownership and digest checks are M7.
+        return .Proposal
+    }
+    .Ready
+}
+
+// Normalize boundaries only for detection; the original report's layout is
+// preserved unless a secret may cross a boundary.
+priv fn security_join_lines(text: str, trim: bool) -> str {
+    let parts: Vec<str>=[]
+    for line in std.text.split(text,"\n") {
+        let part=std.text.replace(line,"\r","")
+        parts.push(if trim { std.text.trim(part) } else { part.clone() })
+    }
+    std.text.join(parts,"")
+}
+
+priv fn security_collapse(text: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(std.text.replace(text," ",""),"\t",""),"\r",""),"\n","")
+}
+
+// M2 treats every authorization scheme as sensitive, including folded headers.
+// M0's reference mask remains unchanged.
+priv fn security_header_rule() -> Option<regex.Matcher> {
+    try regex.Matcher.compile("(?i)(\\bauthorization[\"']?[ \\t]*:[ \\t]*)(?:[^\\r\\n]+|(?:\\r\\n|\\r|\\n)+[^\\r\\n]+)?(?:(?:\\r\\n|\\r|\\n)[ \\t]+[^\\r\\n]*)*",regex.CompileOptions{budget:.Runtime})
+}
+
+priv fn security_headers(text: str) -> Option<str> {
+    let rule=security_header_rule()
+    let .Some(matcher)=rule else { return .None }
+    let output=""
+    let start=0u64
+    for hit in matcher.captures_all(text) {
+        let .Some(span)=hit.get(0) else { return .None }
+        let .Some(prefix)=hit.get(1) else { return .None }
+        output.push(text[start..span.lo])
+        output.push(text[prefix.lo..prefix.hi])
+        output.push("[TOKEN]")
+        start=span.hi
+    }
+    output.push(text[start..text.len()])
+    .Some(output)
+}
+
+priv fn security_redact(redactor: Redactor, text: str, home: str) -> Option<str> {
+    let masked: Option<str> = try redactor.redact(text,home)
+    let .Some(base)=masked else { return .None }
+    security_headers(base)
+}
+
+// Preserve every logical start as a potential token boundary. A bounded
+// report can be checked without quadratic work on untrusted large inputs;
+// larger multiline reports are withheld instead of silently skipping a scan.
+priv fn security_split_risk(redactor: Redactor, joined: str, home: str) -> Option<bool> {
+    let logical=std.text.replace(std.text.replace(joined,"\r\n","\n"),"\r","\n")
+    for separator in [""," "," "] { logical=std.text.replace(logical,separator,"\n") }
+    let lines=std.text.split(logical,"\n")
+    if lines.len()<2 { return .Some(false) }
+    if lines.len()>128 || logical.len()>65536 { return .Some(true) }
+    let label: Option<regex.Matcher> = try regex.Matcher.compile("(?i)\\bauthorization[\"']?[ \\t]*:",regex.CompileOptions{budget:.Runtime})
+    let .Some(auth)=label else { return .None }
+    for pattern in ["(?im)\\bauthorization[\"']?[ \\t]*:[ \\t]*(?:[A-Za-z0-9._-]+[ \\t]*)?\\n(?:[ \\t]*\\n)*[ \\t]*\\S","(?im)\\bauthorization[\"']?[ \\t]*:[^\\n]*\\n(?:[ \\t]*\\n)*[ \\t]*[!-~]"] {
+        let compiled: Option<regex.Matcher> = try regex.Matcher.compile(pattern,regex.CompileOptions{budget:.Runtime})
+        let .Some(folded)=compiled else { return .None }
+        if !folded.captures_all(logical).is_empty() { return .Some(true) }
+    }
+    let start=0u64
+    for line in lines {
+        let suffix=logical[start..logical.len()].clone()
+        start=start+line.len()+1
+        let base: Option<str> = try redactor.redact(suffix,home)
+        let .Some(masked)=base else { return .None }
+        for (raw,known,boundary) in [(security_join_lines(suffix,false),security_join_lines(masked,false),line.len()),
+                                     (security_join_lines(suffix,true),security_join_lines(masked,true),std.text.trim(line).len()),
+                                     (std.text.replace(suffix,"\n"," "),std.text.replace(masked,"\n"," "),line.len()),
+                                     (security_collapse(suffix),security_collapse(masked),security_collapse(line).len())] {
+            // A new label crosses the current logical boundary. Inspect its
+            // actual span, not total matches (a later intact label may lose
+            // its word boundary when lines are concatenated).
+            for hit in auth.captures_all(raw) {
+                let .Some(span)=hit.get(0) else { return .None }
+                if span.lo<boundary && span.hi>boundary { return .Some(true) }
+            }
+            let result: Option<str> = try redactor.redact(raw,home)
+            let .Some(probe)=result else { return .None }
+            if probe!=raw && probe!=known { return .Some(true) }
+        }
+    }
+    .Some(false)
+}
+
+// Mask before truncation. On an ambiguous split, withhold all fragments.
+pub fn security_mask_summary(parts: Vec<str>, home: str, limit: u64) -> Option<str> {
+    if limit==0 || limit>65536 || parts.is_empty() { return .None }
+    let size=0u64
+    for part in parts {
+        if part.len()>4194304-size { return .None }
+        size=size+part.len()
+    }
+    if parts.len()-1>4194304-size { return .None }
+    let joined=std.text.join(parts,"\n")
+    let filter: Option<Redactor> = try Redactor.new()
+    let .Some(redactor)=filter else { return .None }
+    let .Some(s)=security_redact(redactor,joined,home) else { return .None }
+    let .Some(split)=security_split_risk(redactor,joined,home) else { return .None }
+    let text=if split { "[REDACTED_SPLIT]" } else { s.clone() }
+    let cut=sj_offset(text,limit)
+    let .Some(headers)=security_header_rule() else { return .None }
+    for hit in headers.captures_all(text) {
+        let .Some(span)=hit.get(0) else { return .None }
+        if span.lo<cut && cut<span.hi { cut=span.lo; break }
+    }
+    let clipped=text[0..cut].clone()
+    let .Some(rechecked)=security_redact(redactor,clipped,home) else { return .None }
+    if rechecked!=clipped { return .None }
+    .Some(clipped)
+}

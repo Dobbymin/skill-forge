@@ -1,5 +1,14 @@
 namespace skillforge
 
+priv fn fixture_security(result: SecurityResult) -> str {
+    match result {
+        .Ready => "ready",
+        .Pending => "pending",
+        .Denied => "denied",
+        .Proposal => "proposal",
+    }
+}
+
 priv fn fixture_i64(value: str) -> i64 fails { bsqlite.Error } {
     let parsed: Option<i64> = try std.num.parse_i64(value)
     let .Some(n) = parsed else { fail bsqlite.Error.Usage }
@@ -17,7 +26,7 @@ priv fn fixture_ids(rows: bsqlite.RowSet) -> str fails { bsqlite.Error } {
 }
 
 // Synthetic driver. No arguments select a database path or arbitrary SQL.
-priv fn memory_fixture_run(args: Vec<str>, schema: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
     if args.len() < 1 { fail bsqlite.Error.Usage }
     let db = bsqlite.Database.open_rw("m2.sqlite")?
     defer bsqlite.Database.close(move db)
@@ -48,6 +57,36 @@ priv fn memory_fixture_run(args: Vec<str>, schema: str) -> str needs { std.sys.F
             if (try db.query("SELECT rowid FROM $table")) is .Ok { fail bsqlite.Error.Usage }
         }
         return ""
+    }
+    if args[0] == "secure-register" && args.len()==5 {
+        return if security_register(mut db,args[1],args[2],fixture_i64(args[3])?,args[4]=="yes")? { "created" } else { "denied" }
+    }
+    if args[0] == "secure-grant" && args.len()==10 {
+        let expires: Option<i64> = if args[8]=="-" { .None } else { .Some(fixture_i64(args[8])?) }
+        return if security_grant(mut db,args[1],args[2],args[3],args[4],args[5],args[6],fixture_i64(args[7])?,expires,args[9]=="yes")? { "created" } else { "denied" }
+    }
+    if args[0] == "secure-revoke" && args.len()==5 {
+        return if security_revoke(mut db,args[1],args[2],fixture_i64(args[3])?,args[4]=="yes")? { "changed" } else { "denied" }
+    }
+    if args[0] == "secure-collect" && args.len()==6 {
+        return fixture_security(security_collect(mut db,args[1],args[2],args[3],fixture_i64(args[4])?,payload,args[5])?)
+    }
+    if args[0] == "secure-action" && args.len()==8 {
+        return fixture_security(security_prepare_action(mut db,args[1],args[2],args[3],args[4],args[5],fixture_i64(args[6])?,args[7]=="yes")?)
+    }
+    if args[0] == "secure-mask" && args.len()==3 {
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(payload)
+        let .Some(v)=parsed else { fail bsqlite.Error.Usage }
+        let limit=fixture_i64(args[2])?
+        if !v.is_array() || limit<=0 { fail bsqlite.Error.Usage }
+        let parts: Vec<str> = []
+        for i in 0..v.len() {
+            let value=v.at(i) ?? .Null
+            let .Some(part)=value.as_str() else { fail bsqlite.Error.Usage }
+            parts.push(part.clone())
+        }
+        let .Some(output)=security_mask_summary(parts,args[1],limit.to_u64()) else { fail bsqlite.Error.Usage }
+        return output
     }
     if args[0] == "activity" && args.len() == 3 {
         return if memory_mark_activity(mut db,args[1],fixture_i64(args[2])?)? { "changed" } else { "same" }
@@ -157,7 +196,12 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         if std.sys.Fs.read_text("m2.fixture")? != "synthetic M2\n" { return 2 }
         let schema = std.sys.Fs.read_text("schema.sql")?
-        match try memory_fixture_run(std.os.args(), schema) {
+        let args=std.os.args()
+        let payload=if args.len()>0 && (args[0]=="secure-collect" || args[0]=="secure-mask") {
+            let bytes=std.sys.Stdio.read_all_bytes(4194304)?
+            std.text.from_utf8_slice(bytes.view_of())?
+        } else { "" }
+        match try memory_fixture_run(args, schema, payload) {
             .Ok(output) => {
                 std.sys.Stdio.write_out(output)?
                 0
