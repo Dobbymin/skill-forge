@@ -19,6 +19,14 @@ pub fn completed(previous: Option<u64>, offset: u64) -> bool {
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, regex.Refused } {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if args.len() > 0 && args[0] == "--route-plan" {
+            if args.len() != 3 {
+                std.sys.Stdio.write_err_bytes("사용법: skillforge --route-plan SOURCE INTENT\n")?
+                return 2
+            }
+            std.sys.Stdio.write_out(route_plan(args[1], args[2]))?
+            return 0
+        }
         if args.len() > 0 && args[0] == "--session" {
             if args.len() < 2 { return 3 }
             let input = sj_input()?
