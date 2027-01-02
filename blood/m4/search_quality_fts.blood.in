@@ -1,0 +1,146 @@
+namespace skillforge_quality
+
+priv fn qfts_same(a: QualityDoc, b: QualityDoc) -> bool {
+    a.source_key==b.source_key && a.version==b.version && a.priority==b.priority &&
+    a.verified_stamp==b.verified_stamp && a.title==b.title && a.tags==b.tags &&
+    a.text==b.text && a.path==b.path
+}
+priv fn qfts_has(keys: Vec<str>, key: str) -> bool {
+    for k in keys { if k==key { return true } }
+    false
+}
+
+// Match only a named authored field. source_key is an opaque identity column,
+// not a searchable document field. All table/column names are fixed here.
+priv fn qfts_hits(mut db: bsqlite.Database, docs: Vec<QualityDoc>, normalized: bool,
+        field: str, query: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql=if normalized {
+        if field=="title" { "SELECT source_key FROM quality_norm WHERE title MATCH ?1" }
+        else if field=="tags" { "SELECT source_key FROM quality_norm WHERE tags MATCH ?1" }
+        else if field=="text" { "SELECT source_key FROM quality_norm WHERE text MATCH ?1" }
+        else { fail bsqlite.Error.Usage }
+    } else {
+        if field=="title" { "SELECT source_key FROM quality_raw WHERE title MATCH ?1" }
+        else if field=="tags" { "SELECT source_key FROM quality_raw WHERE tags MATCH ?1" }
+        else if field=="text" { "SELECT source_key FROM quality_raw WHERE text MATCH ?1" }
+        else { fail bsqlite.Error.Usage }
+    }
+    let args: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(query)]
+    let rows=db.query_params(sql,args.view_of())?
+    if rows.len()>docs.len() { fail bsqlite.Error.Corrupt }
+    let found: Vec<str>=[]
+    for n in 0..rows.len() {
+        let .Some(value)=rows.cell(n,0) else { fail bsqlite.Error.Corrupt }
+        let .Some(key)=value.as_str() else { fail bsqlite.Error.Corrupt }
+        let known=false
+        for d in docs { if quality_key(d)==key { known=true; break } }
+        if !known || qfts_has(found,key) { fail bsqlite.Error.Corrupt }
+        found.push(key.clone())
+    }
+    move found
+}
+
+@derive(Eq, Ord)
+priv struct QftsRank {
+    reverse_priority: i64,
+    reverse_matches: u64,
+    reverse_stamp: i64,
+    source_key: str,
+    version: i64,
+    key: str,
+}
+priv fn qfts_rank(doc: QualityDoc, hits: u64) -> QftsRank {
+    QftsRank{reverse_priority:-1i64 - doc.priority,reverse_matches:3u64-hits,
+        reverse_stamp:-1i64 - doc.verified_stamp,source_key:doc.source_key.clone(),
+        version:doc.version,key:quality_key(doc)}
+}
+priv fn qfts_top(ranks: Vec<QftsRank>) -> str {
+    let ordered=ranks.clone()
+    ordered.sort()
+    let keys: Vec<str>=[]
+    for item in ordered {
+        if keys.len()>=5 { break }
+        keys.push(item.key.clone())
+    }
+    if keys.is_empty() { "-" } else { std.text.join(keys,",") }
+}
+
+priv fn qfts_text(mut db: bsqlite.Database, docs: Vec<QualityDoc>, lane: str,
+        query: QualityQuery) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if lane!="baseline" && lane!="tags" && lane!="normalized" { fail bsqlite.Error.Usage }
+    let normalized=lane=="normalized"
+    let literal=if normalized { quality_compact(query.text) } else { query.text.clone() }
+    if literal=="" || std.text.split(literal,"\"").len()!=1 || std.text.split(literal,"\0").len()!=1 { fail bsqlite.Error.Usage }
+    // Fixed authored raw tokens: implicit AND within one field. Only the
+    // normalized compact form is a quoted single-token MATCH expression.
+    let term=if normalized { "\"${literal}\"" } else { literal.clone() }
+    let title=qfts_hits(mut db,docs,normalized,"title",term)?
+    let tags: Vec<str>=if lane=="baseline" { [] } else { qfts_hits(mut db,docs,normalized,"tags",term)? }
+    let body=qfts_hits(mut db,docs,normalized,"text",term)?
+    let ranks: Vec<QftsRank>=[]
+    for d in docs {
+        let key=quality_key(d)
+        let hits=0u64
+        if qfts_has(title,key) { hits=hits+1 }
+        if qfts_has(tags,key) { hits=hits+1 }
+        if qfts_has(body,key) { hits=hits+1 }
+        if hits>0 { ranks.push(qfts_rank(d,hits)) }
+    }
+    qfts_top(ranks)
+}
+
+// The caller supplies a new isolated synthetic MemFs handle. This routine
+// has no external query, document, path, or database selector. Unsupported
+// MATCH/FTS errors are propagated; no substitute tokenizer/ranking oracle.
+pub fn quality_benchmark(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let authored=quality_docs()
+    let queries=quality_queries()
+    let paths=quality_paths()
+    if authored.len()!=12 || queries.len()!=5 || paths.len()!=2 { fail bsqlite.Error.Usage }
+    let docs: Vec<QualityDoc>=[]
+    for doc in authored {
+        let duplicate=false
+        for old in docs {
+            if old.source_key==doc.source_key && old.version==doc.version {
+                if !qfts_same(old,doc) { fail bsqlite.Error.Constraint }
+                duplicate=true; break
+            }
+        }
+        if !duplicate { docs.push(doc.clone()) }
+    }
+    if docs.len()!=11 { fail bsqlite.Error.Usage }
+    if !db.query("SELECT name FROM sqlite_schema")?.is_empty() { fail bsqlite.Error.Usage }
+    let _=db.exec("CREATE VIRTUAL TABLE quality_raw USING fts5(source_key,title,tags,text)")?
+    let _=db.exec("CREATE VIRTUAL TABLE quality_norm USING fts5(source_key,title,tags,text)")?
+    for d in docs {
+        let identity=quality_key(d)
+        let raw: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(identity),bsqlite.OwnedVal.text(d.title),bsqlite.OwnedVal.text(d.tags),bsqlite.OwnedVal.text(d.text)]
+        let aliases: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(identity),bsqlite.OwnedVal.text(quality_aliases(d.title)),bsqlite.OwnedVal.text(quality_aliases(d.tags)),bsqlite.OwnedVal.text(quality_aliases(d.text))]
+        let _=db.exec_params("INSERT INTO quality_raw VALUES(?1,?2,?3,?4)",raw.view_of())?
+        let _=db.exec_params("INSERT INTO quality_norm VALUES(?1,?2,?3,?4)",aliases.view_of())?
+    }
+    if db.query("SELECT source_key FROM quality_raw")?.len()!=docs.len() ||
+       db.query("SELECT source_key FROM quality_norm")?.len()!=docs.len() { fail bsqlite.Error.Corrupt }
+    let ids=["q1","q2","q3","q4","q5"]
+    let out="search-quality/1\ncorpus\t12\t11"
+    for lane in ["baseline","tags","normalized"] {
+        for i in 0..queries.len() {
+            let q=queries[i].clone()
+            if q.id!=ids[i] { fail bsqlite.Error.Usage }
+            let keys=qfts_text(mut db,docs,lane,q)?
+            out.push("\nresult\t$lane\t${q.id}\t$keys")
+        }
+    }
+    // Paths are authored labels only, with exact case-sensitive equality.
+    // No path parsing, opening, discovery or filesystem use.
+    let pids=["p1","p2"]
+    for i in 0..paths.len() {
+        let p=paths[i].clone()
+        if p.id!=pids[i] { fail bsqlite.Error.Usage }
+        let ranks: Vec<QftsRank>=[]
+        for d in docs { if d.path==p.text { ranks.push(qfts_rank(d,1u64)) } }
+        let keys=qfts_top(ranks)
+        out.push("\nresult\tpath\t${p.id}\t$keys")
+    }
+    out
+}

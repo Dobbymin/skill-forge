@@ -1,0 +1,28 @@
+namespace skillforge_quality
+
+// The benchmark owns only the fixed MemFs database. Host filesystem and
+// process capabilities are not required by this helper or quality_benchmark.
+priv fn quality_wire() -> Option<str> {
+    provide { std.sys.MemFs } {
+        let opened: Option<bsqlite.Database>=try bsqlite.Database.open_rw("search-quality.db")
+        let .Some(db)=opened else { return .None }
+        defer bsqlite.Database.close(move db)
+        let result: Option<str>=try quality_benchmark(mut db)
+        result
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.write_err_bytes("search quality fixture takes no arguments\n")?
+            return 2
+        }
+        let .Some(wire)=quality_wire() else {
+            std.sys.Stdio.write_err_bytes("search quality fixture failed\n")?
+            return 1
+        }
+        std.sys.Stdio.write_out(wire)?
+        0
+    }
+}
