@@ -1,0 +1,101 @@
+namespace skillforge_wiki
+
+priv fn wp_digest_a() -> str { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+priv fn wp_digest_b() -> str { "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+priv fn wp_prior() -> WikiPrior {
+    WikiPrior{present:true,stamp:100,size:25,digest:wp_digest_a(),last_good:200}
+}
+priv fn wp_empty() -> WikiPrior {
+    WikiPrior{present:false,stamp:-1,size:-1,digest:"",last_good:-1}
+}
+priv fn wp_observation() -> WikiObservation {
+    WikiObservation{scan:"complete",eligibility:"allowed",presence:"present",stamp:100,size:25,
+        digest:"",audit_due:false,tick:201,dependents:["link-z","link-a","link-z"]}
+}
+priv fn wp_matches(plan: WikiPlan, status: str, last: i64, seen: i64, refresh: bool, deps: Vec<str>) -> bool {
+    if plan.status!=status || plan.last_good!=last || plan.seen_candidate!=seen ||
+       plan.metadata_refresh!=refresh || plan.dependents.len()!=deps.len() { return false }
+    for i in 0..deps.len() { if plan.dependents[i]!=deps[i] { return false } }
+    true
+}
+
+// Standalone package entry only. The tests invoke the pure planner directly.
+pub fn main() -> u8 { 0 }
+
+test "wiki plan unchanged repeat" {
+    assert wp_matches(wiki_plan(wp_prior(),wp_observation()),"unchanged",200,201,false,[])
+    assert wp_matches(wiki_plan(wp_prior(),wp_observation()),"unchanged",200,201,false,[])
+}
+test "wiki plan changed stamp or size needs hash" {
+    let obs=wp_observation()
+    obs.stamp=101
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"hash_needed",200,-1,false,[])
+    obs.stamp=100
+    obs.size=26
+    assert wp_matches(wiki_plan(wp_prior(),obs),"hash_needed",200,-1,false,[])
+}
+test "wiki plan same content metadata refresh" {
+    let obs=wp_observation()
+    obs.stamp=101
+    obs.digest=wp_digest_a()
+    assert wp_matches(wiki_plan(wp_prior(),obs),"unchanged",200,201,true,[])
+}
+test "wiki plan changed content only authored dependents" {
+    let obs=wp_observation()
+    obs.stamp=101
+    obs.digest=wp_digest_b()
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"update_proposal",200,201,false,["link-a","link-z"])
+    assert wp_matches(wiki_plan(wp_prior(),obs),"update_proposal",200,201,false,["link-a","link-z"])
+}
+test "wiki plan periodic check same metadata" {
+    let obs=wp_observation()
+    obs.audit_due=true
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"hash_needed",200,-1,false,[])
+    obs.digest=wp_digest_a()
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"unchanged",200,201,false,[])
+    obs.digest=wp_digest_b()
+    assert wp_matches(wiki_plan(wp_prior(),obs),"update_proposal",200,201,false,["link-a","link-z"])
+}
+test "wiki plan new source requires supplied digest" {
+    let obs=wp_observation()
+    assert wp_matches(wiki_plan(wp_empty(),obs.clone()),"hash_needed",-1,-1,false,[])
+    obs.digest=wp_digest_a()
+    obs.dependents=[]
+    assert wp_matches(wiki_plan(wp_empty(),obs),"update_proposal",-1,201,false,[])
+}
+test "wiki plan confirmed missing only proposes removal" {
+    let obs=wp_observation()
+    obs.presence="missing"
+    obs.stamp=-1
+    obs.size=-1
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"missing_proposal",200,-1,false,["link-a","link-z"])
+    assert wp_matches(wiki_plan(wp_empty(),obs),"unchanged",-1,-1,false,[])
+}
+test "wiki plan incomplete or unknown keeps last good" {
+    let obs=wp_observation()
+    obs.scan="incomplete"
+    obs.presence="missing"
+    obs.stamp=-1
+    obs.size=-1
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"stale_manual",200,-1,false,[])
+    assert wp_matches(wiki_plan(wp_empty(),obs.clone()),"pending",-1,-1,false,[])
+    obs.scan="complete"
+    obs.presence="unknown"
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"stale_manual",200,-1,false,[])
+    assert wp_matches(wiki_plan(wp_empty(),obs),"pending",-1,-1,false,[])
+}
+test "wiki plan supplied eligibility precedence" {
+    let obs=wp_observation()
+    obs.eligibility="revoked"
+    obs.scan="incomplete"
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"excluded",200,-1,false,[])
+    obs.eligibility="excluded"
+    assert wp_matches(wiki_plan(wp_prior(),obs.clone()),"excluded",200,-1,false,[])
+    obs.eligibility="unknown"
+    assert wp_matches(wiki_plan(wp_prior(),obs),"pending",200,-1,false,[])
+}
+test "wiki plan supplied digest used even outside periodic check" {
+    let obs=wp_observation()
+    obs.digest=wp_digest_b()
+    assert wp_matches(wiki_plan(wp_prior(),obs),"update_proposal",200,201,false,["link-a","link-z"])
+}
