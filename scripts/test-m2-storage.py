@@ -472,6 +472,14 @@ def check_security(root, path, run):
         (["sk-abcdefghijklmnopqrstuv"], "abcdefghijklmnopqrstuv"),
         (["fixture@example.invalid"], "fixture@example.invalid"),
         (["Authorization: Bot opaque-auth-value"], "opaque-auth-value"),
+        (["Authorization: Bot", "id:opaque-secret-123"], "opaque-secret-123"),
+        (['Authorization: Digest\nusername="alice", response="deadbeef123456"'], "deadbeef123456"),
+        (["curl -H 'Authorization: Bot abc\nopaque-auth-value'"], "opaque-auth-value"),
+        (["Authorization: Bot abc\nopaque-auth-value trailing"], "opaque-auth-value"),
+        (["Authorization: Bot abc\n,opaque-auth-value trailing"], "opaque-auth-value"),
+        (["Authorization:\nBot opaque-part-1\nopaque-part-2"], "opaque-part-2"),
+        (['{"Authorization":"Bot opaque-auth-value"}'], "opaque-auth-value"),
+        (["Proxy-Authorization: Bot opaque-auth-value"], "opaque-auth-value"),
         (["Authorization:\nBot opaque-auth-value"], "opaque-auth-value"),
         (["Authorization: Bot abc\nopaque-auth-value"], "opaque-auth-value"),
         (["Authorization: Bot\ropaque-auth-value"], "opaque-auth-value"),
@@ -498,12 +506,28 @@ def check_security(root, path, run):
         out = mask(parts)
         assert secret not in out, (parts, out)
         assert secret not in mask(parts, 12)
-    for fragments in (["Authoriza", "tion: Bot opaque-value-123"], ["hello", "sk-abc", "defghijklmnopqrstuv"]):
-        for limit in (12, 65536):
-            assert mask(fragments, limit) == "[REDACTED_SPLIT]"[:limit]
+    for fragments in (
+        ["Authoriza", "tion: Bot opaque-value-123"],
+        ["hello", "sk-abc", "defghijklmnopqrstuv"],
+        ["Authoriza", "tion: Bot opaque-value-123", "Authorization: Bot other-opaque-value"],
+        ["Authorization: Bot other-opaque-value", "Authoriza", "tion: Bot opaque-value-123"],
+        ["hello", "Autho", "riza", "tion: Custom opaque-value-123", "Authorization: Bot other-opaque-value"],
+        ["Authoriza ", " tion: Bot opaque-value-123", "Authorization: Bot other-opaque-value"],
+    ):
+        for parts in (fragments, ["\n".join(fragments)]):
+            for limit in (12, 65536):
+                assert mask(parts, limit) == "[REDACTED_SPLIT]"[:limit], (parts, limit)
     for scheme in ("Basic", "Bearer", "Bot", "Custom"):
         out = mask([f"Authorization: {scheme} opaque-value-123\n일반 문장"])
         assert "opaque-value-123" not in out and "일반 문장" in out, out
+    for report, secret in (
+        ("Authorization: Bearer abcdef1234567890", "abcdef1234567890"),
+        ("prefix Authorization: Bot opaque-value-123", "opaque-value-123"),
+        ('{"Authorization":"Bot opaque-auth-value"}', "opaque-auth-value"),
+    ):
+        for limit in range(1, len(report) + 1):
+            out = mask([report], limit)
+            assert secret not in out and len(out) <= limit, (report, limit, out)
     assert mask(["한글 정상 문장"], 4) == "한글 정"
     assert mask(["safe", "ordinary"]) == "safe\nordinary"
     assert mask(["safe\nordinary"]) == "safe\nordinary"
