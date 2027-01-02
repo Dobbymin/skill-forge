@@ -455,6 +455,34 @@ def shared_impact(path, files, run):
     unchanged(path,files,projected_only)
 
 
+def vote_bound(path, files, run):
+    source = "cap-source38"
+    item = "cap38"
+    with connect(path) as db:
+        add_evidence(db,source,"cap-session","cap-root")
+        new_item(db,item)
+        version(db,item,1)
+        fact(db,item,1,source,"direct_correction")
+    assert run("activate",P,R,item,"1","60") == "changed"
+    def append(db, start, end):
+        for n in range(start,end):
+            eid = f"cap38-proof-{n}"
+            add_evidence(db,eid,"cap-session",f"cap-event-{n}")
+            fact(db,item,1,eid,"direct_correction")
+    with connect(path) as db:
+        append(db,0,512)  # total 513 links; 512 remain after exclusion
+    old = unchanged(path,files,lambda: plan(run,source))
+    assert records(old,"version") == [(item,"1","unlink-only","512","0")]
+    assert records(old,"votes") == [(item,"1","eligible","1")]
+    unchanged(path,files,lambda: recheck(run,old,"same",eid=source))
+    with connect(path) as db:
+        append(db,512,513)  # total 514 links; now beyond scoped bound
+    def rejected():
+        run("impact-plan",P,R,source,okay=False)
+        run("impact-recheck",P,R,source,input=old.encode("utf-8"),okay=False)
+    unchanged(path,files,rejected)
+
+
 def suppression_seed(path):
     with connect(path) as db:
         new_item(db, "stale38")
@@ -467,6 +495,16 @@ def suppression_seed(path):
             add_evidence(db, name, name, name, observed=seen)
         # A handoff records the *same* pre-suppression incident in another session.
         add_evidence(db,"s-handoff","sfresh","s-old",observed=130)
+        # A previously observed incident is not new just because it first
+        # reaches this item later, or had no earlier support attachment.
+        add_evidence(db,"s-elsewhere-old","other-old","other-event",observed=90)
+        fact(db,"separate38",1,"s-elsewhere-old","direct_correction")
+        add_evidence(db,"s-elsewhere-new","other-new","other-event",observed=130)
+        add_evidence(db,"s-unlinked-old","unlinked-old","unlinked-event",observed=100)
+        add_evidence(db,"s-unlinked-new","unlinked-new","unlinked-event",observed=130)
+        add_evidence(db,"s-runtime-new","runtime-new","hidden-event",observed=130)
+        for proof in ("s-elsewhere-new","s-unlinked-new","s-runtime-new"):
+            fact(db,"stale38",2,proof,"direct_correction")
         fact(db,"stale38",1,"s-history","direct_correction")
         fact(db,"separate38",1,"s-other","direct_correction")
         for name in ("s-old","s-now","s-good","s-handoff","s-invalid","s-archive","s-future"):
@@ -538,12 +576,21 @@ def suppression(path, files, run):
         lookup("candidate",key("a different candidate"),110,"allow")
         lookup("item",c,110,"merge_only")
         lookup("item",d,150,"blocked")
-        for e in ("s-old","s-now","s-handoff","s-other","s-history","s-archive","s-invalid",
+        for e in ("s-old","s-now","s-handoff","s-elsewhere-new","s-unlinked-new",
+                  "s-other","s-history","s-archive","s-invalid",
                   "s-model","s-weak","s-unknown","s-negative","s-future","privateQ38","missing38"):
             lookup("item",d,150,"blocked",e)
         lookup("item",d,150,"review","s-good")
+        lookup("item",d,150,"review","s-runtime-new")
         lookup("item",d,150,"allow","s-good",project=Q)
     unchanged(path, files, ordinary)
+    # Importing an earlier observation from another concrete runtime must not
+    # alter the caller-local outcome for this otherwise fresh incident.
+    with connect(path) as db:
+        add_evidence(db,"s-runtime-old","runtime-old","hidden-event",
+                     runtime="claude_code",observed=90)
+        fact(db,"otherRT38",1,"s-runtime-old","direct_correction")
+    unchanged(path,files,ordinary)
     # Stale cannot be rebound to another item, and an ordinary suppression may
     # not be "unignored" using the ban-only release action.
     def no_release():
@@ -621,6 +668,7 @@ def check(root, path, run):
     graph(path,run)
     impacts(root,path,files,run)
     shared_impact(path,files,run)
+    vote_bound(path,files,run)
     suppression(path,files,run)
     assert all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1
                and p.read_bytes() == saved for p,saved in contents)

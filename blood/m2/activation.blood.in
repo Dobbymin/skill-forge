@@ -136,7 +136,12 @@ priv fn memory_collect_votes_scoped(mut db: bsqlite.Database, item: str, number:
     let prior=db.query_params("SELECT DISTINCT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id $join $old_join WHERE s.item_id=?1 AND s.number<?2 AND s.polarity='for' $old_scope",p.view_of())?
     if scoped && prior.len()>4096 { fail bsqlite.Error.Usage }
     let rows=db.query_params("SELECT e.project_id,e.session_id,e.event_id,s.polarity,f.origin,f.category,f.verified,f.identity_known,f.generalized FROM support s JOIN evidence e ON e.id=s.evidence_id $join LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id WHERE s.item_id=?1 AND s.number=?2 AND x.evidence_id IS NULL AND (?3 IS NULL OR s.evidence_id!=?3) $new_scope",q.view_of())?
-    if rows.len() > 512 { return .None }
+    if rows.len() > 512 {
+        // A bounded impact projection must not convert overflow into a
+        // definitive disable or rollback proposal. Defer the entire plan.
+        if scoped { fail bsqlite.Error.Usage }
+        return .None
+    }
     let votes: Vec<MemoryVote> = []
     for i in 0..rows.len() {
         let .Some(origin) = rows.cell(i,4) else { fail bsqlite.Error.Corrupt }

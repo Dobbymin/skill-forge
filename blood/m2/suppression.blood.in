@@ -97,11 +97,12 @@ priv fn suppression_new_fact(mut db: bsqlite.Database, project: str, runtime: st
         if origin!="user" || (category!="ordinary" && category!="standing" && category!="persistent" &&
             category!="direct_correction" && category!="resolved_failure" && category!="confirmed_decision") { return false }
     }
-    // A handoff of a pre-suppression incident is not new information. Only
-    // caller-visible evidence influences the decision for a shared item.
-    let history: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.text(project),
-        bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.text(event),bsqlite.OwnedVal.Int(created)]
-    db.query_params("SELECT e.id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id WHERE s.item_id=?1 AND e.project_id=?2 AND z.runtime=?3 AND e.event_id=?4 AND e.observed_at<=?5 LIMIT 1",history.view_of())?.is_empty()
+    // A handoff of a pre-suppression incident is not new information, even
+    // when the earlier evidence was unlinked or supported another item.
+    // Only the caller's project/runtime history can influence this decision.
+    let history: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),
+        bsqlite.OwnedVal.text(event),bsqlite.OwnedVal.Int(created)]
+    db.query_params("SELECT e.id FROM evidence e JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id WHERE e.project_id=?1 AND z.runtime=?2 AND e.event_id=?3 AND e.observed_at<=?4 LIMIT 1",history.view_of())?.is_empty()
 }
 
 priv fn suppression_check_snapshot(mut db: bsqlite.Database, project: str, runtime: str, kind: str,
