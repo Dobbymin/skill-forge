@@ -16,7 +16,7 @@ DIGEST = hashlib.sha256(b"fixture body").hexdigest()
 def build(root):
     source = REPO / "blood"
     for name, target in (("model.blood.in", "model.blood"), ("driver.blood.in", "main.blood"),
-                         ("activation.blood.in", "activation.blood"), ("schema.sql", "schema.sql")):
+                         ("activation.blood.in", "activation.blood"), ("lifecycle.blood.in", "lifecycle.blood"), ("schema.sql", "schema.sql")):
         shutil.copyfile(source / "m2" / name, root / target)
     manifest = (source / "package.blood").read_text().replace(
         'deps: [Dep { name: "regex", source: .Blood }]',
@@ -148,6 +148,188 @@ def check_activation(path, run):
     run("activation", B, "codex", "pref-two", "1", okay=False)
     assert hashlib.sha256(path.read_bytes()).digest() == before
     print(f"T04: {len(cases)} activation cases; repeated decisions preserved storage")
+
+
+def check_lifecycle(path, run):
+    """T06: real Blood transitions, scope collisions, activity age and retention."""
+    def db_read(sql, args=()):
+        with closing(sqlite3.connect(path)) as db:
+            return db.execute(sql,args).fetchall()
+
+    def state(item):
+        return db_read("SELECT state,current_version,last_used FROM item WHERE id=?", (item,))[0]
+
+    def visible(project=A, runtime="codex", flag="yes"):
+        return set(run("visible", project, runtime, flag).splitlines())
+
+    def prepare_version(item, number, evidence, category="persistent"):
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("INSERT INTO version VALUES(?,?,?,?,'reason','fixture','pass','user',1)",
+                       (item, number, f"versions/{item}-{number}.md", DIGEST))
+            db.execute("INSERT INTO support VALUES(?,?,?,'for')", (item,number,evidence))
+            db.execute("INSERT INTO support_fact VALUES(?,?,?,'user',?,1,1,1)",
+                       (item,number,evidence,category))
+            db.commit()
+
+    # Current request beats remembered Project/Global defaults; fixed safety and
+    # authoritative Wiki beat lower-level memory. Same level disagreement is withheld.
+    assert run("priority","4","bun","yes","5","pnpm","yes") == "bun"
+    assert run("priority","1","npm","yes","4","bun","yes","5","pnpm","yes") == "npm"
+    assert run("priority","0","deny","yes","1","npm","yes") == "deny"
+    assert run("priority","2","project-guidance","yes","3","wiki","yes","4","old","yes") == "project-guidance"
+    assert run("priority","3","wiki","yes","4","stale","yes") == "wiki"
+    assert run("priority","4","bun","yes","4","npm","yes","5","pnpm","yes") == ""
+    assert run("priority","4","candidate","no","5","pnpm","yes") == "pnpm"
+    assert run("priority","4","inactive","no") == ""
+    assert run("priority","4","bun","yes","4","bun","yes") == "bun"
+
+    before = visible()
+    for item in ("pref-persistent","pref-two","global-approved","correction","procedure","failure","p-standing","decision"):
+        assert item not in before
+        assert run("activate",A,"codex",item,"1","10") == "changed"
+        assert run("activate",A,"codex",item,"1","10") == "same"
+    assert run("activate",A,"codex","validation-pending","1","10") == "same"
+    assert run("activate",A,"codex","global-unapproved","1","10") == "same"
+    assert "global-approved" in visible()
+    assert "global-approved" not in visible(flag="no")
+    assert "pref-persistent" not in visible(project=B)
+    run("activate",B,"codex","pref-persistent","1","10",okay=False)
+
+    assert state("pref-persistent") == ("active",1,None)
+    visible()
+    assert state("pref-persistent") == ("active",1,None)
+    run("use",A,"codex","pref-persistent","11",okay=False)
+    assert run("activity",A,"11") == "changed"
+    assert run("activity",A,"11") == "same"
+    assert run("use",A,"codex","pref-persistent","11") == "changed"
+    assert run("use",A,"codex","pref-persistent","11") == "same"
+    assert state("pref-persistent") == ("active",1,11)
+
+    assert run("conflict",A,"codex","exception","pref-persistent","global-approved","12") == "same"
+    assert run("conflict",A,"codex","runtime-exception","pref-persistent","a","12") == "same"
+    assert run("conflict",A,"codex","same-scope","pref-persistent","pref-two","12") == "changed"
+    assert run("conflict",A,"codex","same-scope","pref-two","pref-persistent","12") == "same"
+    assert state("pref-persistent")[0] == state("pref-two")[0] == "conflicted"
+    assert not {"pref-persistent","pref-two"} & visible()
+    prepare_version("pref-persistent",2,"a5")
+    run("restore",A,"codex","pref-persistent","2","13","yes",okay=False)
+    run("resolve",A,"codex","same-scope","pref-persistent","2","13","no",okay=False)
+    assert run("resolve",A,"codex","same-scope","pref-persistent","2","13","yes") == "changed"
+    assert run("resolve",A,"codex","same-scope","pref-persistent","2","13","yes") == "same"
+    assert state("pref-persistent")[:2] == ("candidate",2)
+    assert state("pref-two")[0] == "superseded"
+    assert not {"pref-persistent","pref-two"} & visible()
+    run("activate",A,"codex","pref-persistent","1","14",okay=False)
+    assert run("activate",A,"codex","pref-persistent","2","14") == "changed"
+    prepare_version("pref-two",2,"a5")
+    assert run("restore",A,"codex","pref-two","2","14","yes") == "changed"
+    assert "pref-two" not in visible()
+    assert run("activate",A,"codex","pref-two","2","15") == "changed"
+    run("supersede",A,"codex","pref-two","16","no",okay=False)
+    assert run("supersede",A,"codex","pref-two","16","yes") == "changed"
+    assert state("pref-two")[0] == "superseded"
+
+    # A linked third opposition is suppressed too; a partial group approval
+    # cannot reactivate a winner while a connected conflict remains unresolved.
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        for item,eid in (("multi1","a"),("multi2","a4"),("multi3","a5")):
+            db.execute("INSERT INTO item(id,project_id,runtime,kind) VALUES(?,?,'shared','preference')",(item,A))
+            db.execute("INSERT INTO version VALUES(?,1,?,?,'reason','fixture','pass','user',1)",(item,f"versions/{item}.md",DIGEST))
+            db.execute("INSERT INTO support VALUES(?,1,?,'for')",(item,eid))
+            db.execute("INSERT INTO support_fact VALUES(?,1,?,'user','persistent',1,1,1)",(item,eid))
+        db.commit()
+    for item in ("multi1","multi2","multi3"):
+        assert run("activate",A,"codex",item,"1","20") == "changed"
+    assert run("conflict",A,"codex","multi-a","multi1","multi2","21") == "changed"
+    assert run("conflict",A,"codex","multi-b","multi2","multi3","22") == "changed"
+    assert not {"multi1","multi2","multi3"} & visible()
+    prepare_version("multi1",2,"a8")
+    run("resolve",A,"codex","multi-a","multi1","2","23","yes",okay=False)
+    assert run("resolve-group",A,"codex","multi1","2","23","yes","multi-a","multi-b") == "changed"
+    assert run("resolve-group",A,"codex","multi1","2","23","yes","multi-a","multi-b") == "same"
+    assert state("multi1")[:2] == ("candidate",2)
+    assert state("multi2")[0] == state("multi3")[0] == "superseded"
+    assert run("activate",A,"codex","multi1","2","24") == "changed"
+    assert "multi1" in visible()
+
+    # Only projects whose generalized facts actually qualify can age a Global memory.
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("INSERT INTO support VALUES('global-verified-project',1,'d','for')")
+        db.execute("INSERT INTO support_fact VALUES('global-verified-project',1,'d','model','ordinary',1,1,1)")
+        db.executemany("INSERT INTO project_day VALUES(?,?)", [(C,d) for d in range(11,111)])
+        db.commit()
+    assert run("activate",A,"codex","global-verified-project","1","10") == "changed"
+    assert run("archive-idle",A,"codex","global-verified-project","500") == "same"
+
+    # Inactivity measures observed project days, not calendar gaps.
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executemany("INSERT INTO project_day VALUES(?,?)",[(A,d) for d in range(12,100)])
+        db.commit()
+    assert run("use",A,"codex","procedure","90") == "changed"
+    assert run("archive-idle",A,"codex","correction","500") == "same"  # 89 activity days
+    assert run("archive-idle",A,"codex","procedure","500") == "same"
+    assert run("activity",A,"501") == "changed"
+    assert run("archive-idle",A,"codex","correction","501") == "changed" # 90
+    assert run("archive-idle",A,"codex","global-verified-project","501") == "changed"
+    assert "correction" not in visible()
+    assert run("archive-idle",A,"codex","procedure","501") == "same"   # last actual use reset
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executemany("INSERT INTO project_day VALUES(?,?)",[(A,d) for d in range(502,582)])
+        db.commit()
+    assert run("archive-idle",A,"codex","procedure","581") == "changed"
+    assert run("archive-idle",A,"codex","failure","581") == "same"     # 170 days
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executemany("INSERT INTO project_day VALUES(?,?)",[(A,d) for d in range(582,591)])
+        db.commit()
+    assert run("archive-idle",A,"codex","failure","590") == "same"     # 179
+    assert run("activity",A,"591") == "changed"
+    assert run("archive-idle",A,"codex","failure","591") == "changed"  # 180
+    for item in ("pref-persistent","p-standing","decision"):
+        assert run("archive-idle",A,"codex",item,"900") == "same"
+        assert state(item)[0] == "active"
+    # Explicit restoration creates a new candidate and never silently injects.
+    prepare_version("correction",2,"a5",category="direct_correction")
+    assert run("restore",A,"codex","correction","2","592","yes") == "changed"
+    assert "correction" not in visible()
+    assert run("activate",A,"codex","correction","2","593") == "changed"
+
+    # Opposing evidence arriving in an old incident immediately suppresses injection.
+    assert run("opposition",A,"codex","pref-persistent","2","a3","700") == "changed"
+    assert state("pref-persistent")[0] == "conflicted"
+    assert "pref-persistent" not in visible()
+    # Loss of a qualifying vote demotes to candidate, preserving all history.
+    assert run("invalidate",A,"codex","a5",str(701*86400),"incorrect") == "changed"
+    assert run("invalidate",A,"codex","a5",str(701*86400),"incorrect") == "same"
+    assert state("correction")[0] == "candidate"
+    assert "correction" not in visible()
+    assert db_read("SELECT summary FROM evidence WHERE id='a5'") == [("synthetic fact",)]
+    run("invalidate",B,"codex","a5",str(701*86400),"incorrect",okay=False)
+
+    # Calendar retention is separate from activity-based item archiving.
+    since=86400
+    run("model-error",A,"err-fixture","1","timeout")
+    run("retention",A,str(30*since))
+    assert db_read("SELECT error_id FROM model_error_archive") == []
+    run("retention",A,str(30*since+1))
+    assert db_read("SELECT error_id FROM model_error_archive") == [("err-fixture",)]
+    run("retention",A,str(180*since))
+    assert db_read("SELECT evidence_id FROM evidence_archive") == []
+    run("retention",A,str(180*since+1))
+    archived=db_read("SELECT evidence_id FROM evidence_archive ORDER BY evidence_id")
+    assert archived and ("b",) not in archived and ("a",) in archived
+    run("retention",A,str(181*since))
+    assert db_read("SELECT evidence_id FROM evidence_archive ORDER BY evidence_id") == archived
+    assert run("evidence",A,"codex") == ""
+    assert run("evidence",B,"codex") == "b\n"
+    assert db_read("SELECT summary FROM evidence WHERE id='a'") == [("A private",)]
+    assert db_read("SELECT category FROM model_error WHERE id='err-fixture'") == [("timeout",)]
+    print("T06: priority, scoped conflict, candidate revalidation, activity age, invalidation, retention verified")
 
 
 def check(root):
@@ -307,6 +489,7 @@ def check(root):
             run("advance", B, "codex", "same", "6", okay=False, code=4)
             db.rollback()
     check_activation(path, run)
+    check_lifecycle(path, run)
     # Existing source and version file stay untouched. Incomplete schema rejects reads.
     with closing(sqlite3.connect(path)) as db:
         db.execute("DROP TRIGGER support_project_insert")

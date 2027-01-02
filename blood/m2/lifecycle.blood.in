@@ -1,0 +1,348 @@
+namespace skillforge
+
+priv fn m2_int(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(v) = rows.cell(row,col) else { fail bsqlite.Error.Corrupt }
+    let .Some(n) = v.as_i64() else { fail bsqlite.Error.Corrupt }
+    n
+}
+
+// All day arguments use a caller-normalized calendar day; there is no dependence
+// on the process wall clock. Actual-use recording is separate from list/search.
+priv fn lifecycle_item(mut db: bsqlite.Database, project: str, runtime: str, item: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !memory_runtime(runtime) || !memory_project_exists(mut db,project)? { fail bsqlite.Error.Usage }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item)]
+    let rows = db.query_params("SELECT state,kind,scope,coalesce(project_id,''),runtime,coalesce(current_version,0),coalesce(last_used,-1) FROM item WHERE id=?",params.view_of())?
+    if rows.len() != 1 { fail bsqlite.Error.NotFound }
+    if (m2_text(rows,0,2)? != "global" && m2_text(rows,0,3)? != project) ||
+       (m2_text(rows,0,4)? != "shared" && m2_text(rows,0,4)? != runtime) { fail bsqlite.Error.Usage }
+    rows
+}
+
+// Must be called inside the same writer transaction as the policy check.
+priv fn lifecycle_change(mut db: bsqlite.Database, item: str, old: str, next: str, number: i64, day: i64, reason: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if day < 0 || number <= 0 { fail bsqlite.Error.Usage }
+    let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item)]
+    let history = db.query_params("SELECT coalesce(max(seq),0),coalesce(max(day),-1) FROM state_history WHERE item_id=?",key.view_of())?
+    let used = db.query_params("SELECT coalesce(i.last_used,-1),coalesce(p.registered_at/86400,0) FROM item i LEFT JOIN project p ON p.id=i.project_id WHERE i.id=?",key.view_of())?
+    if day < m2_int(used,0,0)? || day < m2_int(used,0,1)? { fail bsqlite.Error.Constraint }
+    if day < m2_int(history,0,1)? { fail bsqlite.Error.Constraint }
+    let seq = std.i64.checked_add(m2_int(history,0,0)?,1) ?? -1
+    if seq <= 0 { fail bsqlite.Error.Constraint }
+    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(next),bsqlite.OwnedVal.Int(number),bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.text(old)]
+    if db.exec_params("UPDATE item SET state=?1,current_version=?2,last_used=CASE WHEN ?1='active' THEN NULL ELSE last_used END WHERE id=?3 AND state=?4",values.view_of())? != 1 {
+        fail bsqlite.Error.Constraint
+    }
+    let entry: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(seq),bsqlite.OwnedVal.Int(number),bsqlite.OwnedVal.text(old),bsqlite.OwnedVal.text(next),bsqlite.OwnedVal.Int(day),bsqlite.OwnedVal.text(reason)]
+    let _ = db.exec_params("INSERT INTO state_history VALUES(?,?,?,?,?,?,?)",entry.view_of())?
+}
+
+pub fn memory_activate(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut connection =>
+        let rows = lifecycle_item(mut connection,project,runtime,item)?
+        let current = m2_int(rows,0,5)?
+        let state = m2_text(rows,0,0)?
+        if state == "active" && current == number { return false }
+        if state != "candidate" || number <= 0 || number < current || day < 0 { fail bsqlite.Error.Usage }
+        let result = memory_evaluate(mut connection,project,runtime,item,number)?
+        if !(result is .Eligible) { return false }
+        lifecycle_change(mut connection,item,"candidate","active",number,day,"eligible")?
+        true
+    }?
+}
+
+pub fn memory_mark_activity(mut db: bsqlite.Database, project: str, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if day < 0 { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(day)]
+        if connection.query_params("SELECT id FROM project WHERE id=?1 AND registered_at/86400<=?2",args.view_of())?.len() != 1 { fail bsqlite.Error.Usage }
+        if !connection.query_params("SELECT day FROM project_day WHERE project_id=? AND day=?",args.view_of())?.is_empty() { return false }
+        let _ = connection.exec_params("INSERT INTO project_day VALUES(?,?)",args.view_of())?
+        true
+    }?
+}
+
+pub fn memory_mark_use(mut db: bsqlite.Database, project: str, runtime: str, item: str, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut connection =>
+        let rows = lifecycle_item(mut connection,project,runtime,item)?
+        let version = m2_int(rows,0,5)?
+        if m2_text(rows,0,0)? != "active" || day < 0 { fail bsqlite.Error.Usage }
+        let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(version),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.Int(day)]
+        if !connection.query_params("SELECT day FROM memory_use WHERE item_id=? AND version=? AND project_id=? AND runtime=? AND day=?",key.view_of())?.is_empty() { return false }
+        let version_key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(version)]
+        let history = connection.query_params("SELECT coalesce(max(day),-1) FROM state_history WHERE item_id=? AND version=? AND to_state='active'",version_key.view_of())?
+        let activation = m2_int(history,0,0)?
+        if activation < 0 || day < activation || day < m2_int(rows,0,6)? { fail bsqlite.Error.Usage }
+        if !(memory_evaluate(mut connection,project,runtime,item,version)? is .Eligible) { fail bsqlite.Error.Usage }
+        let _ = connection.exec_params("INSERT INTO memory_use VALUES(?,?,?,?,?)",key.view_of())?
+        let update: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(day),bsqlite.OwnedVal.text(item)]
+        let _ = connection.exec_params("UPDATE item SET last_used=? WHERE id=?",update.view_of())?
+        true
+    }?
+}
+
+pub fn memory_archive_idle(mut db: bsqlite.Database, project: str, runtime: str, item: str, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut connection =>
+        let rows = lifecycle_item(mut connection,project,runtime,item)?
+        if m2_text(rows,0,0)? != "active" || day < 0 { return false }
+        let kind = m2_text(rows,0,1)?
+        let threshold = if kind == "failure" { 180i64 } else if kind == "correction" || kind == "procedure" { 90i64 } else { return false }
+        let version = m2_int(rows,0,5)?
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(version)]
+        let history = connection.query_params("SELECT coalesce(max(day),-1) FROM state_history WHERE item_id=? AND version=? AND to_state='active'",args.view_of())?
+        let activated = m2_int(history,0,0)?
+        if activated < 0 { return false }
+        let last = m2_int(rows,0,6)?
+        let base = if last > activated { last } else { activated }
+        if day < base { fail bsqlite.Error.Usage }
+        let scope = m2_text(rows,0,2)?
+        if scope == "global" {
+            let .Some(votes) = memory_collect_votes(mut connection,item,version)? else { return false }
+            let projects: Vec<str> = []
+            for v in votes {
+                if v.prior || !v.positive || !v.generalized || !m2_valid_vote(v,kind) || !m2_qualified(v,kind) { continue }
+                let seen = false
+                for p in projects { if p == v.project { seen = true } }
+                if !seen { projects.push(v.project.clone()) }
+            }
+            let days: Vec<i64> = []
+            for p in projects {
+                let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(p),bsqlite.OwnedVal.Int(base),bsqlite.OwnedVal.Int(day)]
+                let activity = connection.query_params("SELECT day FROM project_day WHERE project_id=? AND day>? AND day<=? ORDER BY day LIMIT 180",args.view_of())?
+                for i in 0..activity.len() {
+                    let d = m2_int(activity,i,0)?
+                    let seen = false
+                    for old in days { if old == d { seen = true } }
+                    if !seen && days.len() < threshold.to_u64() { days.push(d) }
+                }
+                if days.len() >= threshold.to_u64() { break }
+            }
+            if days.len() < threshold.to_u64() { return false }
+        } else {
+            let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(base),bsqlite.OwnedVal.Int(day)]
+            let count = connection.query_params("SELECT count(*) FROM project_day WHERE project_id=? AND day>? AND day<=?",args.view_of())?
+            if m2_int(count,0,0)? < threshold { return false }
+        }
+        lifecycle_change(mut connection,item,"active","archived",version,day,"inactivity")?
+        true
+    }?
+}
+
+pub fn memory_restore(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64, day: i64, approved: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut connection =>
+        let rows = lifecycle_item(mut connection,project,runtime,item)?
+        let state = m2_text(rows,0,0)?
+        if !approved || (state != "archived" && state != "superseded" && state != "conflicted") || number <= m2_int(rows,0,5)? { fail bsqlite.Error.Usage }
+        if state == "conflicted" {
+            let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item)]
+            if !connection.query_params("SELECT c.id FROM memory_conflict c LEFT JOIN conflict_resolution r ON r.conflict_id=c.id WHERE (c.left_id=?1 OR c.right_id=?1) AND r.conflict_id IS NULL",key.view_of())?.is_empty() { fail bsqlite.Error.Usage }
+        }
+        lifecycle_change(mut connection,item,state,"candidate",number,day,"restore")?
+        true
+    }?
+}
+
+// The pair is an explicit, already identified contradiction, not a semantic
+// guess. Different project/global/runtime scopes are exceptions, not conflicts.
+pub fn memory_conflict(mut db: bsqlite.Database, project: str, runtime: str, conflict: str, a: str, b: str, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if a == b || conflict == "" || day < 0 { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let left = if a < b { a.clone() } else { b.clone() }
+        let right = if a < b { b.clone() } else { a.clone() }
+        let l = lifecycle_item(mut connection,project,runtime,left)?
+        let r = lifecycle_item(mut connection,project,runtime,right)?
+        if m2_text(l,0,2)? != m2_text(r,0,2)? || m2_text(l,0,3)? != m2_text(r,0,3)? || m2_text(l,0,4)? != m2_text(r,0,4)? { return false }
+        let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(conflict)]
+        let saved = connection.query_params("SELECT left_id,right_id,day FROM memory_conflict WHERE id=?",key.view_of())?
+        if !saved.is_empty() {
+            if m2_text(saved,0,0)? != left || m2_text(saved,0,1)? != right || m2_int(saved,0,2)? != day { fail bsqlite.Error.Constraint }
+            return false
+        }
+        let ls = m2_text(l,0,0)?
+        let rs = m2_text(r,0,0)?
+        if (ls != "active" && ls != "conflicted") || (rs != "active" && rs != "conflicted") { fail bsqlite.Error.Usage }
+        let pair: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(left),bsqlite.OwnedVal.text(right)]
+        if !connection.query_params("SELECT c.id FROM memory_conflict c LEFT JOIN conflict_resolution r ON r.conflict_id=c.id WHERE c.left_id=? AND c.right_id=? AND r.conflict_id IS NULL",pair.view_of())?.is_empty() { return false }
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(conflict),bsqlite.OwnedVal.text(left),bsqlite.OwnedVal.text(right),bsqlite.OwnedVal.Int(day)]
+        let _ = connection.exec_params("INSERT INTO memory_conflict VALUES(?,?,?,?)",params.view_of())?
+        if ls == "active" { lifecycle_change(mut connection,left,"active","conflicted",m2_int(l,0,5)?,day,"scope_conflict")? }
+        if rs == "active" { lifecycle_change(mut connection,right,"active","conflicted",m2_int(r,0,5)?,day,"scope_conflict")? }
+        true
+    }?
+}
+
+priv fn lifecycle_contains(values: Vec<str>, target: str) -> bool {
+    for v in values { if v == target { return true } }
+    false
+}
+
+// Approval must cover every unresolved edge of this connected conflict group.
+// A partial decision cannot reactivate an item with another unresolved opposition.
+pub fn memory_resolve_group(mut db: bsqlite.Database, project: str, runtime: str, conflicts: Vec<str>, winner: str, number: i64, day: i64, approved: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !approved || day < 0 || conflicts.is_empty() { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let chosen = lifecycle_item(mut connection,project,runtime,winner)?
+        let scope: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(m2_text(chosen,0,2)?),bsqlite.OwnedVal.text(m2_text(chosen,0,3)?),bsqlite.OwnedVal.text(m2_text(chosen,0,4)?)]
+        let pairs = connection.query_params("SELECT c.id,c.left_id,c.right_id,c.day,coalesce(r.winner,''),coalesce(r.new_version,0),coalesce(r.day,-1) FROM memory_conflict c JOIN item i ON i.id=c.left_id LEFT JOIN conflict_resolution r ON r.conflict_id=c.id WHERE i.scope=? AND coalesce(i.project_id,'')=? AND i.runtime=?",scope.view_of())?
+        let checked: Vec<str> = []
+        let resolved = 0u64
+        for id in conflicts {
+            if lifecycle_contains(checked,id) { fail bsqlite.Error.Usage }
+            checked.push(id.clone())
+            let found = false
+            for i in 0..pairs.len() {
+                if m2_text(pairs,i,0)? != id { continue }
+                found = true
+                let saved = m2_text(pairs,i,4)?
+                if saved != "" {
+                    if saved != winner || m2_int(pairs,i,5)? != number || m2_int(pairs,i,6)? != day { fail bsqlite.Error.Constraint }
+                    resolved = resolved + 1
+                }
+            }
+            if !found { fail bsqlite.Error.NotFound }
+        }
+        if resolved == checked.len() { return false }
+        if resolved != 0 || m2_text(chosen,0,0)? != "conflicted" || number <= m2_int(chosen,0,5)? { fail bsqlite.Error.Usage }
+        let participants: Vec<str> = [winner.clone()]
+        let visited: Vec<str> = []
+        let changed = true
+        while changed {
+            changed = false
+            for i in 0..pairs.len() {
+                let id = m2_text(pairs,i,0)?
+                if m2_text(pairs,i,4)? != "" || lifecycle_contains(visited,id) { continue }
+                let left = m2_text(pairs,i,1)?
+                let right = m2_text(pairs,i,2)?
+                if !lifecycle_contains(participants,left) && !lifecycle_contains(participants,right) { continue }
+                if !lifecycle_contains(checked,id) || day < m2_int(pairs,i,3)? { fail bsqlite.Error.Usage }
+                if !lifecycle_contains(participants,left) { participants.push(left.clone()) }
+                if !lifecycle_contains(participants,right) { participants.push(right.clone()) }
+                visited.push(id.clone())
+                changed = true
+            }
+        }
+        if visited.len() != checked.len() { fail bsqlite.Error.Usage }
+        for item in participants {
+            let row = lifecycle_item(mut connection,project,runtime,item)?
+            if m2_text(row,0,0)? != "conflicted" { fail bsqlite.Error.Usage }
+            if item == winner {
+                lifecycle_change(mut connection,item,"conflicted","candidate",number,day,"resolve")?
+            } else {
+                lifecycle_change(mut connection,item,"conflicted","superseded",m2_int(row,0,5)?,day,"replacement")?
+            }
+        }
+        for id in checked {
+            let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(winner),bsqlite.OwnedVal.Int(number),bsqlite.OwnedVal.Int(day)]
+            let _ = connection.exec_params("INSERT INTO conflict_resolution VALUES(?,?,?,?)",args.view_of())?
+        }
+        true
+    }?
+}
+
+pub fn memory_resolve_conflict(mut db: bsqlite.Database, project: str, runtime: str, conflict: str, winner: str, number: i64, day: i64, approved: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let conflicts: Vec<str> = [conflict.clone()]
+    memory_resolve_group(mut db,project,runtime,conflicts,winner,number,day,approved)?
+}
+
+pub fn memory_supersede(mut db: bsqlite.Database, project: str, runtime: str, item: str, day: i64, approved: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !approved { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let rows = lifecycle_item(mut connection,project,runtime,item)?
+        if m2_text(rows,0,0)? != "active" { fail bsqlite.Error.Usage }
+        lifecycle_change(mut connection,item,"active","superseded",m2_int(rows,0,5)?,day,"replacement")?
+        true
+    }?
+}
+
+// Distinguish true contrary evidence from lack of sufficient affirmative votes.
+priv fn memory_reconsider_inside(mut db: bsqlite.Database, project: str, runtime: str, item: str, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = lifecycle_item(mut db,project,runtime,item)?
+    if m2_text(rows,0,0)? != "active" { return false }
+    let number = m2_int(rows,0,5)?
+    if memory_evaluate(mut db,project,runtime,item,number)? is .Eligible { return false }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number)]
+    let contrary = db.query_params("SELECT f.origin,f.category,f.verified,f.identity_known,e.project_id,e.session_id,e.event_id FROM support s JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id JOIN evidence e ON e.id=s.evidence_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id WHERE s.item_id=? AND s.number=? AND s.polarity='against' AND x.evidence_id IS NULL",args.view_of())?
+    let kind = m2_text(rows,0,1)?
+    for i in 0..contrary.len() {
+        let v = MemoryVote { project:m2_text(contrary,i,4)?,session:m2_text(contrary,i,5)?,event:m2_text(contrary,i,6)?,origin:m2_text(contrary,i,0)?,category:m2_text(contrary,i,1)?,positive:false,verified:m2_bool(contrary,i,2)?,known:m2_bool(contrary,i,3)?,generalized:false,prior:false }
+        if m2_valid_vote(v,kind) {
+            lifecycle_change(mut db,item,"active","conflicted",number,day,"opposition")?
+            return true
+        }
+    }
+    lifecycle_change(mut db,item,"active","candidate",number,day,"evidence_lost")?
+    true
+}
+
+pub fn memory_reconsider(mut db: bsqlite.Database, project: str, runtime: str, item: str, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate() { mut connection =>
+        memory_reconsider_inside(mut connection,project,runtime,item,day)?
+    }?
+}
+
+pub fn memory_invalidate(mut db: bsqlite.Database, project: str, runtime: str, evidence: str, now: i64, reason: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !memory_runtime(runtime) || now < 0 { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let scope: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.Int(now)]
+        if connection.query_params("SELECT e.id FROM evidence e JOIN session s ON s.id=e.session_id AND s.project_id=e.project_id WHERE e.id=?1 AND e.project_id=?2 AND s.runtime=?3 AND e.observed_at<=?4",scope.view_of())?.len() != 1 { fail bsqlite.Error.Usage }
+        let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(evidence)]
+        let saved = connection.query_params("SELECT reason FROM evidence_invalid WHERE evidence_id=?",key.view_of())?
+        if !saved.is_empty() {
+            if m2_text(saved,0,0)? != reason { fail bsqlite.Error.Constraint }
+            return false
+        }
+        let entry: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.Int(now),bsqlite.OwnedVal.text(reason)]
+        let _ = connection.exec_params("INSERT INTO evidence_invalid VALUES(?,?,?)",entry.view_of())?
+        let active = connection.query_params("SELECT i.id FROM item i JOIN support s ON s.item_id=i.id AND s.number=i.current_version WHERE i.state='active' AND s.evidence_id=?",key.view_of())?
+        for i in 0..active.len() {
+            let _ = memory_reconsider_inside(mut connection,project,runtime,m2_text(active,i,0)?,now/86400)?
+        }
+        true
+    }?
+}
+
+pub fn memory_record_error(mut db: bsqlite.Database, project: str, id: str, now: i64, category: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now < 0 { fail bsqlite.Error.Usage }
+    let project_time: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now)]
+    if db.query_params("SELECT id FROM project WHERE id=? AND registered_at<=?",project_time.view_of())?.len() != 1 { fail bsqlite.Error.Usage }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now),bsqlite.OwnedVal.text(category)]
+    let _ = db.exec_params("INSERT INTO model_error VALUES(?,?,?,?)",args.view_of())?
+}
+
+// Retention archives metadata without deleting original summaries or history.
+pub fn memory_retention(mut db: bsqlite.Database, project: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now < 0 || !memory_project_exists(mut db,project)? { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now),bsqlite.OwnedVal.Int(now-180*86400)]
+        let _ = connection.exec_params("INSERT INTO evidence_archive SELECT e.id,?2 FROM evidence e LEFT JOIN evidence_archive a ON a.evidence_id=e.id WHERE e.project_id=?1 AND e.observed_at<=?3 AND a.evidence_id IS NULL",args.view_of())?
+        let errs: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now),bsqlite.OwnedVal.Int(now-30*86400)]
+        let _ = connection.exec_params("INSERT INTO model_error_archive SELECT e.id,?2 FROM model_error e LEFT JOIN model_error_archive a ON a.error_id=e.id WHERE e.project_id=?1 AND e.occurred_at<=?3 AND a.error_id IS NULL",errs.view_of())?
+    }?
+}
+
+// Higher priority input wins without mutating any memory. Equal-level contrary
+// values are withheld instead of silently picking a fallback or either side.
+pub struct RuleInput {
+    pub level: u8,
+    pub value: str,
+    pub active: bool,
+}
+
+pub fn memory_priority(inputs: Vec<RuleInput>) -> Option<str> {
+    // 0 safety, 1 current request, 2 project instructions, 3 Wiki original,
+    // 4 project memory, 5 global memory, 6 default.
+    let rank = 7u8
+    let chosen = ""
+    let conflict = false
+    for input in inputs {
+        if !input.active || input.level > 6 || input.value == "" { continue }
+        if input.level < rank {
+            rank = input.level
+            chosen = input.value.clone()
+            conflict = false
+        } else if input.level == rank && chosen != input.value {
+            conflict = true
+        }
+    }
+    if rank == 7 || conflict { return .None }
+    .Some(chosen)
+}
