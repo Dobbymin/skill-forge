@@ -26,7 +26,7 @@ skill-forge init
 skill-forge run --project "$PWD" --show-input
 ```
 
-출력에서 모델에 보낼 내용을 확인합니다. 가림은 완전하지 않으므로 공유가 허용된 세션만 사용합니다.
+출력에서 모델에 보낼 내용의 형식과 범위를 확인합니다. 미리보기는 처리 이력을 반영하지 않아 다음 `run`이 보낼 목록과 다를 수 있습니다. 이미 처리한 세션이 있으면 `run`은 이를 건너뛰고 미리보기에 없던 세션을 보낼 수 있습니다. 가림도 완전하지 않으므로 모든 세션의 공유가 허용된 프로젝트에서만 실행합니다.
 
 ```sh
 skill-forge run --project "$PWD"
@@ -52,7 +52,7 @@ skill-forge promote <name>
 | --- | --- |
 | `skill-forge init` | 현재 Git 저장소를 등록합니다. |
 | `skill-forge run` | 등록한 모든 저장소의 세션을 수집합니다. `--project <경로>`로 하나만 선택합니다. |
-| `skill-forge run --show-input` | 모델에 보낼 입력을 출력합니다. 모델을 호출하지 않습니다. |
+| `skill-forge run --show-input` | 처리 이력과 관계없이 최근 세션의 입력을 출력합니다. 모델을 호출하지 않습니다. |
 | `skill-forge run --dry-run` | 모델에 입력을 보내고 결과를 출력하지만 저장하지 않습니다. |
 | `skill-forge run --auto --project <경로>` | 수집 후 후보를 자동 검사하고 적용하며 미사용 스킬을 보관합니다. |
 | `skill-forge list` | 현재 프로젝트의 후보와 스킬을 보여줍니다. `--all`은 모든 등록 프로젝트를 보여줍니다. |
@@ -70,6 +70,8 @@ skill-forge run --auto --project "$PWD"
 ```
 
 `--auto`는 `--project`가 필요하며 `--dry-run`, `--show-input`과 함께 쓸 수 없습니다. 모델 검사를 통과한 후보를 사람 승인 없이 설치합니다. 모델 검사는 잘못된 규칙이나 악성 지시를 모두 막지 못하므로 설치된 스킬을 확인해야 합니다.
+
+자동 검사는 수집과 별도로 모델을 호출하며 `--show-input`에 나오지 않는 내용도 보냅니다. 후보와 설치된 스킬의 본문, 가림 처리한 `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/CLAUDE.md`, `.claude/rules/`와 여기서 `@경로`로 가져온 저장소 안 파일의 전문이 포함됩니다. 비공개 지침이 있으면 `--auto`를 쓰지 마세요.
 
 설치하거나 고친 지 14일이 지났고 최근 14일 Claude Code 호출 기록이 없는 스킬은 보관 대상입니다. 직접 `promote`한 스킬도 포함하며 Codex 사용은 세지 않습니다. 기록을 읽지 못하거나 최근 14일 기록이 하나도 없으면 보관하지 않습니다. 보관한 스킬을 되돌리는 명령은 없습니다.
 
@@ -94,7 +96,7 @@ python3 scripts/launchd.py status
 
 ## Safety와 현재 한계
 
-- `--dry-run`도 입력을 모델로 보냅니다. 외부 전송 없이 입력을 확인하려면 `--show-input`을 사용합니다.
+- `--dry-run`도 입력을 모델로 보냅니다. `--show-input`은 외부로 보내지 않지만 다음 `run`의 전송 목록이나 `--auto` 검사 입력을 그대로 보여주지는 않습니다.
 - 가림은 패턴 검사이며 익명화를 보장하지 않습니다. 공유가 허용되지 않은 실제 세션이나 비밀값을 보내지 마세요. 미리보기 출력도 주의해서 다루세요.
 - 승인된 스킬은 해당 프로젝트의 `.claude/skills`와 `.agents/skills`에 링크됩니다. 전역 스킬은 만들지 않습니다.
 - 실제 후보 품질과 하루 운영은 아직 확인하지 못했습니다. [검증 결과와 확인 방법](docs/v1-verification.md)을 참고하세요.
@@ -105,7 +107,7 @@ python3 scripts/launchd.py status
 | --- | --- |
 | Rust 안정판, Git | CLI 설치와 프로젝트 등록 |
 | 로그인된 Claude CLI와 구독 | 모델 호출. 기본 모델은 Sonnet입니다. |
-| macOS 또는 Linux | 모델 실행. `promote`는 Windows에서 지원하지 않습니다. |
+| macOS 또는 Linux | 모델 실행과 `list`, `promote`, `remove`. Windows에서는 지원하지 않습니다. |
 | Python 3 | macOS launchd 예약과 관련 검사 |
 
 `SKILL_FORGE_HOME`은 등록 정보와 작업 데이터의 위치를 바꾸며 기본값은 `~/.skill-forge/`입니다. `CLAUDE_CONFIG_DIR`은 읽을 Claude 자료의 위치를 바꾸며 기본값은 `~/.claude/`입니다. 모델 호출은 Claude CLI의 기본 로그인 계정을 사용합니다.
