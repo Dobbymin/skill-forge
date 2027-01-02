@@ -49,10 +49,16 @@ priv fn fixture_reflect_payload() -> str needs { std.sys.Stdio } fails { bsqlite
 priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { bsqlite.Error } {
     if args.len() < 1 { fail bsqlite.Error.Usage }
     let planning=args[0]=="ruminate-plan"
-    let plan_db: Option<std.sys.Stat> = if planning {
+    let auditing=args[0]=="meditate-audit"
+    if auditing {
+        if args.len()!=6 { fail bsqlite.Error.Usage }
+        let .Some(home)=std.sys.Env.var("HOME") else { fail bsqlite.Error.Usage }
+        if home!=args[5] || !rmp_fixture(home) { fail bsqlite.Error.Usage }
+    }
+    let plan_db: Option<std.sys.Stat> = if planning || auditing {
         try std.sys.Fs.lstat("m2.sqlite")
     } else { .None }
-    let reader = planning || args[0]=="impact-plan" || args[0]=="impact-recheck" || args[0]=="suppress-check"
+    let reader = planning || auditing || args[0]=="impact-plan" || args[0]=="impact-recheck" || args[0]=="suppress-check"
     if args[0] != "init" {
         let present: Option<std.sys.Stat> = try std.sys.Fs.lstat("m2.sqlite")
         let .Some(st) = present else { fail bsqlite.Error.Usage }
@@ -77,6 +83,15 @@ priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str nee
         if !(scope is .Ready) { return reflect_not_ready(scope) }
         let manifest=fixture_reflect_payload()?
         let result=memory_ruminate(mut db,args[1],args[2],args[3],args[4],args[5],now,cap,used,args[9],home,manifest)?
+        let .Some(before)=plan_db else { return "pending" }
+        let after: Option<std.sys.Stat> = try std.sys.Fs.lstat("m2.sqlite")
+        let .Some(current)=after else { return "pending" }
+        if !rmp_same_file(before,current) { return "pending" }
+        return result
+    }
+    if auditing {
+        let now=fixture_i64(args[4])?
+        let result=memory_meditate(mut db,args[1],args[2],args[3],now,args[5])?
         let .Some(before)=plan_db else { return "pending" }
         let after: Option<std.sys.Stat> = try std.sys.Fs.lstat("m2.sqlite")
         let .Some(current)=after else { return "pending" }
@@ -276,7 +291,18 @@ priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str nee
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let args=std.os.args()
-        let schema=if args.len()>0 && args[0]=="ruminate-plan" {
+        let schema=if args.len()>0 && args[0]=="meditate-audit" {
+            let home=std.sys.Env.var("HOME") ?? ""
+            if args.len()!=6 || home!=args[5] || !rmp_fixture(home) {
+                std.sys.Stdio.write_err_bytes("M2 storage rejected operation\n")?
+                return 1
+            }
+            let .Some(sql)=rmp_control("schema.sql",4194304) else {
+                std.sys.Stdio.write_err_bytes("M2 storage rejected operation\n")?
+                return 1
+            }
+            sql
+        } else if args.len()>0 && args[0]=="ruminate-plan" {
             let home=std.sys.Env.var("HOME") ?? ""
             if args.len()!=11 || home!=args[10] || !rmp_fixture(home) {
                 std.sys.Stdio.write_err_bytes("M2 storage rejected operation\n")?

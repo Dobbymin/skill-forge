@@ -1,0 +1,132 @@
+namespace skillforge
+
+pub struct MedProof {
+    pub id: str,
+    pub polarity: str,
+    pub verified: bool,
+    pub known: bool,
+    pub origin: str,
+    pub category: str,
+    pub observed_at: i64,
+}
+pub struct MedItem {
+    pub id: str,
+    pub runtime: str,
+    pub kind: str,
+    pub state: str,
+    pub version: i64,
+    pub digest: str,
+    pub verdict: str,
+    pub activated_day: i64,
+    pub last_used: i64,
+    pub active_days: i64,
+    pub proofs: Vec<MedProof>,
+}
+pub struct MedEdge {
+    pub left: str,
+    pub right: str,
+    pub relation: str,
+}
+pub struct MedSnapshot {
+    pub items: Vec<MedItem>,
+    pub conflicts: Vec<MedEdge>,
+    pub derived: Vec<MedEdge>,
+    pub unlinked: Vec<MedProof>,
+}
+pub struct MedFinding {
+    pub kind: str,
+    pub item: str,
+    pub target: str,
+    pub evidence: Vec<str>,
+}
+
+// The caller has checked project/runtime permission in a read-only snapshot.
+// Only IDs and stored metadata are selected. No summaries or file paths.
+pub fn med_snapshot(mut db: bsqlite.Database, project: str, runtime: str, now_s: i64) -> Option<MedSnapshot> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now_s<0 || !reflect_input_uuid(project) || !memory_runtime(runtime) { return .None }
+    let day=now_s/86400
+    let scope: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
+    let p: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now_s)]
+    if db.query_params("SELECT 1 FROM project WHERE id=?1 AND registered_at<=?2",p.view_of())?.len()!=1 { return .None }
+    let rows=db.query_params("SELECT CASE WHEN length(CAST(i.id AS BLOB)) BETWEEN 1 AND 512 THEN i.id ELSE '' END,i.runtime,i.kind,i.state,coalesce(i.current_version,0),coalesce(i.last_used,-1) FROM item i WHERE i.scope='project' AND i.project_id=?1 AND (i.runtime=?2 OR i.runtime='shared') ORDER BY i.id LIMIT 257",scope.view_of())?
+    if rows.len()>256 { return .None }
+    let items: Vec<MedItem>=[]
+    let total=0u64
+    for i in 0..rows.len() {
+        let id=m2_text(rows,i,0)?; let lane=m2_text(rows,i,1)?; let kind=m2_text(rows,i,2)?; let state=m2_text(rows,i,3)?
+        let current=m2_int(rows,i,4)?; let last=m2_int(rows,i,5)?
+        if !reflect_store_handle(id) || current<0 { return .None }
+        let one: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(id)]
+        let pointed: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.Int(current)]
+        let number=current; let digest=""; let verdict=""; let created=-1i64
+        // An unactivated candidate can have a draft rather than a current pointer.
+        if current>0 || state=="candidate" {
+            let rev=if current==0 { db.query_params("SELECT number,digest,verdict,created_at FROM version WHERE item_id=?1 ORDER BY number DESC LIMIT 1",one.view_of())? } else { db.query_params("SELECT number,digest,verdict,created_at FROM version WHERE item_id=?1 AND number=?2",pointed.view_of())? }
+            if rev.len()==1 { number=m2_int(rev,0,0)?; digest=m2_text(rev,0,1)?; verdict=m2_text(rev,0,2)?; created=m2_int(rev,0,3)? } else if current>0 { return .None }
+        }
+        let version_key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.Int(number)]
+        let activated=m2_int(db.query_params("SELECT coalesce(max(day),-1) FROM state_history WHERE item_id=?1 AND version=?2 AND to_state='active'",version_key.view_of())?,0,0)?
+        let history=m2_int(db.query_params("SELECT coalesce(max(day),-1) FROM state_history WHERE item_id=?1",one.view_of())?,0,0)?
+        if current==0 && activated>=0 { return .None }
+        if !reflect_store_handle(id) || number<0 || last < -1 || activated < -1 || history < -1 || last>day || activated>day || history>day { return .None }
+        if number==0 { if state=="active" || digest!="" || verdict!="" || created!=-1 || activated!=-1 { return .None } } else if !graph_hex64(digest) || created<0 || created>now_s || (verdict!="pass" && verdict!="pending" && verdict!="fail") { return .None }
+        let active_days=0i64
+        if activated>=0 {
+            let base=if last>activated { last } else { activated }
+            let activity: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(base),bsqlite.OwnedVal.Int(day)]
+            active_days=m2_int(db.query_params("SELECT count(*) FROM project_day WHERE project_id=?1 AND day>?2 AND day<=?3",activity.view_of())?,0,0)?
+        }
+        let proofs: Vec<MedProof>=[]
+        if number>0 {
+            let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.Int(number),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.Int(now_s)]
+            let facts=db.query_params("SELECT CASE WHEN length(CAST(e.id AS BLOB)) BETWEEN 1 AND 512 THEN e.id ELSE '' END,s.polarity,coalesce(f.verified,0),coalesce(f.identity_known,0),coalesce(f.origin,'unknown'),coalesce(f.category,'unconfirmed'),e.observed_at FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id LEFT JOIN evidence_archive a ON a.evidence_id=e.id WHERE s.item_id=?1 AND s.number=?2 AND e.project_id=?3 AND z.runtime=?4 AND z.result NOT IN ('rejected','invalid') AND e.observed_at<=?5 AND x.evidence_id IS NULL AND a.evidence_id IS NULL AND (f.category IS NULL OR f.category!='rejected') ORDER BY e.id LIMIT 513",key.view_of())?
+            if total+facts.len()>512 { return .None }
+            total=total+facts.len()
+            for j in 0..facts.len() {
+                let eid=m2_text(facts,j,0)?
+                if !reflect_store_handle(eid) { return .None }
+                proofs.push(MedProof{id:eid,polarity:m2_text(facts,j,1)?,verified:m2_bool(facts,j,2)?,known:m2_bool(facts,j,3)?,origin:m2_text(facts,j,4)?,category:m2_text(facts,j,5)?,observed_at:m2_int(facts,j,6)?})
+            }
+        }
+        items.push(MedItem{id:id,runtime:lane,kind:kind,state:state,version:number,digest:digest,verdict:verdict,activated_day:activated,last_used:last,active_days:active_days,proofs:move proofs})
+    }
+    let conflicts: Vec<MedEdge>=[]
+    let derived: Vec<MedEdge>=[]
+    let pairs=db.query_params("SELECT CASE WHEN length(CAST(c.left_id AS BLOB)) BETWEEN 1 AND 512 THEN c.left_id ELSE '' END,CASE WHEN length(CAST(c.right_id AS BLOB)) BETWEEN 1 AND 512 THEN c.right_id ELSE '' END,c.day FROM memory_conflict c JOIN item l ON l.id=c.left_id JOIN item r ON r.id=c.right_id LEFT JOIN conflict_resolution x ON x.conflict_id=c.id WHERE l.scope='project' AND r.scope='project' AND l.project_id=?1 AND r.project_id=?1 AND (l.runtime=?2 OR l.runtime='shared') AND r.runtime=l.runtime AND x.conflict_id IS NULL ORDER BY c.left_id,c.right_id,c.id LIMIT 513",scope.view_of())?
+    if pairs.len()>512 { return .None }
+    for i in 0..pairs.len() {
+        let left=m2_text(pairs,i,0)?; let right=m2_text(pairs,i,1)?; let happened=m2_int(pairs,i,2)?
+        if !reflect_store_handle(left) || !reflect_store_handle(right) || happened<0 || happened>day { return .None }
+        conflicts.push(MedEdge{left:left,right:right,relation:"conflict"})
+    }
+    let links=db.query_params("SELECT CASE WHEN length(CAST(d.source_id AS BLOB)) BETWEEN 1 AND 512 THEN d.source_id ELSE '' END,CASE WHEN length(CAST(d.target_id AS BLOB)) BETWEEN 1 AND 512 THEN d.target_id ELSE '' END,d.relation FROM derived d JOIN item s ON s.id=d.source_id JOIN item t ON t.id=d.target_id WHERE s.scope='project' AND t.scope='project' AND s.project_id=?1 AND t.project_id=?1 AND (t.runtime=?2 OR t.runtime='shared') AND (s.runtime=t.runtime OR s.runtime='shared') ORDER BY d.source_id,d.target_id,d.relation LIMIT 513",scope.view_of())?
+    if pairs.len()+links.len()>512 { return .None }
+    for i in 0..links.len() {
+        let left=m2_text(links,i,0)?; let right=m2_text(links,i,1)?; let relation=m2_text(links,i,2)?
+        if !reflect_store_handle(left) || !reflect_store_handle(right) || !graph_relation(relation) { return .None }
+        derived.push(MedEdge{left:left,right:right,relation:relation})
+    }
+    let unlinked: Vec<MedProof>=[]
+    let since: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.Int(now_s)]
+    let sources=db.query_params("SELECT DISTINCT CASE WHEN length(CAST(e.id AS BLOB)) BETWEEN 1 AND 512 THEN e.id ELSE '' END,e.observed_at,CASE WHEN length(CAST(v.incident_key AS BLOB))=64 THEN v.incident_key ELSE '' END FROM evidence e JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id JOIN event v ON v.id=e.event_id AND v.project_id=e.project_id JOIN reflect_candidate c ON c.evidence_id=e.id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id LEFT JOIN evidence_archive a ON a.evidence_id=e.id WHERE e.project_id=?1 AND z.runtime=?2 AND z.result NOT IN ('rejected','invalid') AND e.observed_at<=?3 AND x.evidence_id IS NULL AND a.evidence_id IS NULL ORDER BY e.id LIMIT 513",since.view_of())?
+    if sources.len()>512 { return .None }
+    let receipts_seen=0u64
+    for i in 0..sources.len() {
+        let eid=m2_text(sources,i,0)?
+        if !reflect_store_handle(eid) { return .None }
+        let incident=m2_text(sources,i,2)?
+        if !graph_hex64(incident) { continue }
+        if suppression_check_snapshot(mut db,project,runtime,"event",incident,now_s,.None)?!="allow" { continue }
+        let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(eid),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
+        if !db.query_params("SELECT 1 FROM support s JOIN item i ON i.id=s.item_id WHERE s.evidence_id=?1 AND i.scope='project' AND i.project_id=?2 AND (i.runtime=?3 OR i.runtime='shared') LIMIT 1",key.view_of())?.is_empty() { continue }
+        let one: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(eid)]
+        let receipts=db.query_params("SELECT known,verified FROM reflect_candidate WHERE evidence_id=?1 ORDER BY source_ref LIMIT 513",one.view_of())?
+        if receipts.is_empty() || receipts_seen+receipts.len()>512 || total>=512 { return .None }
+        receipts_seen=receipts_seen+receipts.len()
+        let known=true; let verified=true
+        for j in 0..receipts.len() { if !m2_bool(receipts,j,0)? { known=false }; if !m2_bool(receipts,j,1)? { verified=false } }
+        total=total+1
+        unlinked.push(MedProof{id:eid,polarity:"for",verified:verified,known:known,origin:"user",category:"unlinked",observed_at:m2_int(sources,i,1)?})
+    }
+    .Some(MedSnapshot{items:move items,conflicts:move conflicts,derived:move derived,unlinked:move unlinked})
+}

@@ -1,0 +1,118 @@
+namespace skillforge
+
+priv fn mdc_candidate(i: MedItem) -> bool {
+    i.state=="candidate" && (i.kind=="procedure" || i.kind=="skill")
+}
+
+priv fn mdc_find(s: MedSnapshot, id: str) -> Option<MedItem> {
+    for i in s.items { if i.id==id { return .Some(i.clone()) } }
+    .None
+}
+
+priv fn mdc_seen(ids: Vec<str>, id: str) -> bool {
+    for value in ids { if value==id { return true } }
+    false
+}
+
+priv fn mdc_user_category(p: MedProof) -> bool {
+    p.origin=="user" && (p.category=="ordinary" || p.category=="standing" ||
+        p.category=="persistent" || p.category=="direct_correction" ||
+        p.category=="resolved_failure" || p.category=="confirmed_decision")
+}
+
+priv fn mdc_refs(i: MedItem) -> Vec<str> {
+    let refs: Vec<str>=[]
+    for p in i.proofs {
+        if p.id!="" && p.known && p.verified && p.polarity=="for" && mdc_user_category(p) && !mdc_seen(refs,p.id) {
+            refs.push(p.id.clone())
+        }
+    }
+    refs.sort()
+    move refs
+}
+
+priv fn mdc_uncertain(s: MedSnapshot, i: MedItem) -> bool {
+    if i.version<=0 || !graph_hex64(i.digest) || (i.verdict!="pending" && i.verdict!="pass") { return true }
+    for edge in s.conflicts {
+        if edge.left==i.id || edge.right==i.id { return true }
+    }
+    for p in i.proofs {
+        if p.origin=="model" { continue }
+        if !p.known { return true }
+        if mdc_user_category(p) && (!p.verified || p.polarity!="for") { return true }
+    }
+    false
+}
+
+priv fn mdc_result(kind: str, item: str, target: str, refs: Vec<str>) -> MedFinding {
+    MedFinding{kind:kind.clone(),item:item.clone(),target:target.clone(),evidence:refs.clone()}
+}
+
+// A report is not a vote, approval, validation receipt, or write plan.
+priv fn mdc_base(s: MedSnapshot, c: MedItem) -> MedFinding {
+    let refs=mdc_refs(c)
+    if refs.is_empty() || mdc_uncertain(s,c) { return mdc_result("review",c.id,"",refs) }
+    let exact: Vec<str>=[]
+    for i in s.items {
+        if i.state=="active" && i.runtime==c.runtime && i.kind==c.kind && i.digest==c.digest { exact.push(i.id.clone()) }
+    }
+    if exact.len()>1 { return mdc_result("review",c.id,"",refs) }
+    if exact.len()==1 {
+        let .Some(i)=mdc_find(s,exact[0]) else { return mdc_result("review",c.id,"",refs) }
+        if i.verdict!="pass" || mdc_uncertain(s,i) { return mdc_result("review",c.id,"",refs) }
+        return mdc_result("skip",c.id,i.id,refs)
+    }
+    let targets: Vec<str>=[]
+    for edge in s.derived {
+        if edge.left!=c.id && edge.right!=c.id { continue }
+        let other=if edge.left==c.id { edge.right.clone() } else { edge.left.clone() }
+        let .Some(i)=mdc_find(s,other) else { return mdc_result("review",c.id,"",refs) }
+        if i.state=="candidate" { continue }
+        if edge.right!=c.id || i.state!="active" || i.runtime!=c.runtime || i.kind!="skill" ||
+            (edge.relation!="derived" && edge.relation!="adapted") || i.digest==c.digest ||
+            i.verdict!="pass" || mdc_uncertain(s,i) {
+            return mdc_result("review",c.id,"",refs)
+        }
+        if !mdc_seen(targets,i.id) { targets.push(i.id.clone()) }
+    }
+    if targets.is_empty() { return mdc_result("create",c.id,"",refs) }
+    if targets.len()!=1 { return mdc_result("review",c.id,"",refs) }
+    let .Some(i)=mdc_find(s,targets[0]) else { return mdc_result("review",c.id,"",refs) }
+    let old: Vec<str>=[]
+    for p in i.proofs { old.push(p.id.clone()) }
+    let fresh: Vec<str>=[]
+    for id in refs { if !mdc_seen(old,id) { fresh.push(id.clone()) } }
+    if fresh.is_empty() { return mdc_result("review",c.id,"",refs) }
+    mdc_result("patch",c.id,i.id,fresh)
+}
+
+pub fn med_decisions(s: MedSnapshot) -> Vec<MedFinding> {
+    let ids: Vec<str>=[]
+    for i in s.items { if mdc_candidate(i) { ids.push(i.id.clone()) } }
+    ids.sort()
+    let base: Vec<MedFinding>=[]
+    for id in ids {
+        let .Some(c)=mdc_find(s,id) else { continue }
+        base.push(mdc_base(s,c))
+    }
+    let out: Vec<MedFinding>=[]
+    for n in 0..base.len() {
+        let f=base[n].clone()
+        if f.kind=="review" { out.push(f); continue }
+        let .Some(c)=mdc_find(s,f.item) else { continue }
+        let canonical=n
+        for k in 0..n {
+            let .Some(peer)=mdc_find(s,base[k].item) else { continue }
+            if peer.runtime==c.runtime && peer.kind==c.kind && peer.digest==c.digest { canonical=k; break }
+        }
+        if canonical==n { out.push(f); continue }
+        let anchor=base[canonical].clone()
+        // Do not silently discard an alternate explicit existing target or
+        // reinforce an uncertain canonical candidate.
+        if anchor.kind=="review" || (f.target!="" && f.target!=anchor.target) {
+            out.push(mdc_result("review",c.id,"",mdc_refs(c))); continue
+        }
+        out.push(mdc_result("reinforce",c.id,anchor.item,mdc_refs(c)))
+    }
+    move out
+}

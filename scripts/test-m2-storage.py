@@ -126,13 +126,73 @@ def ruminate_process_run(root, env, args, payload, expected_code):
 
 
 
+MEDITATE_KINDS = {b"duplicate", b"conflict", b"stale", b"dormant", b"unlinked",
+                  b"skip", b"reinforce", b"create", b"patch", b"review"}
+
+
+def meditate_process_output(result, expected_code):
+    assert expected_code in (0, 1, 4), "invalid expected audit status"
+    assert result.returncode == expected_code, "unexpected audit exit status"
+    if expected_code:
+        assert result.stdout == b"", "failed audit emitted stdout"
+        assert result.stderr == REFLECT_ERRORS[expected_code], "unexpected audit diagnostic"
+        return ""
+    assert result.stderr == b"", "unexpected audit stderr"
+    if result.stdout in (b"pending", b"denied"):
+        return result.stdout.decode("ascii")
+    assert len(result.stdout) <= 65536 and result.stdout.isascii(), "unexpected audit bytes"
+    rows = result.stdout.split(b"\n")
+    assert rows[:2] == [b"meditate/1", b"status\tready"], "unexpected audit header"
+
+    def ident(value):
+        return value != b"-" and re.fullmatch(rb"[A-Za-z0-9:_.-]{1,512}", value) is not None
+
+    for row in rows[2:]:
+        fields = row.split(b"\t")
+        assert len(fields) == 5 and fields[0] == b"finding", "unexpected audit row"
+        _, kind, item, target, evidence = fields
+        assert kind in MEDITATE_KINDS and ident(item), "unexpected audit finding identity"
+        assert target == b"-" or ident(target), "unexpected audit target"
+        if evidence != b"-":
+            ids = evidence.split(b",")
+            assert all(ident(x) for x in ids) and ids == sorted(set(ids)), "unexpected audit evidence IDs"
+    return result.stdout.decode("ascii")
+
+
+def check_meditate_process_validator():
+    def fake(rc, out, err=b""):
+        return subprocess.CompletedProcess(["synthetic-audit-validator"], rc, out, err)
+    header = b"meditate/1\nstatus\tready"
+    valid = header + b"\nfinding\tduplicate\ta\tb\te1,e2"
+    for output in (header, valid, b"pending", b"denied"):
+        assert meditate_process_output(fake(0, output), 0) == output.decode("ascii")
+    for code, diagnostic in REFLECT_ERRORS.items():
+        assert meditate_process_output(fake(code, b"", diagnostic), code) == ""
+    for code, result in (
+            (1, fake(-9, b"")), (1, fake(1, b"pending", REFLECT_ERRORS[1])),
+            (0, fake(0, valid + b"\n")), (0, fake(0, valid, b"unexpected")),
+            (0, fake(0, valid.replace(b"e1,e2", b"e2,e1"))),
+            (0, fake(0, valid.replace(b"e1,e2", b"e1,e1"))),
+            (0, fake(0, valid.replace(b"duplicate", b"unknown"))),
+            (0, fake(0, header + b"\nfinding\tstale\t" + b"x"*513 + b"\t-\t-")),
+            (0, fake(0, header + b"\nfinding\tstale\ta\t-\t-"*4000)),
+            (0, fake(0, b"pending\nfinding\tstale\ta\t-\t-"))):
+        try:
+            meditate_process_output(result, code)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("audit checker accepted a false result")
+
+
 def build(root):
     source = REPO / "blood"
     for name, target in (("model.blood.in", "model.blood"), ("driver.blood.in", "main.blood"),
                          ("activation.blood.in", "activation.blood"), ("lifecycle.blood.in", "lifecycle.blood"), ("security.blood.in", "security.blood"), ("graph.blood.in", "graph.blood"), ("suppression.blood.in", "suppression.blood"), ("impact.blood.in", "impact.blood"), ("schema.sql", "schema.sql")):
         shutil.copyfile(source / "m2" / name, root / target)
     for name in ("reflect_input", "reflect_classify", "reflect_store", "reflect",
-                 "ruminate_input", "ruminate_policy", "ruminate_identity", "ruminate"):
+                 "ruminate_input", "ruminate_policy", "ruminate_identity", "ruminate",
+                 "meditate_data", "meditate_audit", "meditate_decision", "meditate"):
         shutil.copyfile(source / "m3" / (name + ".blood.in"), root / (name + ".blood"))
     schema = root / "schema.sql"
     schema.write_bytes(schema.read_bytes() + (source / "m3" / "reflect.sql").read_bytes())
@@ -665,6 +725,7 @@ def check_security(root, path, run):
 def check(root):
     check_reflect_process_validator()
     check_ruminate_process_validator()
+    check_meditate_process_validator()
     build(root)
     env = {"HOME": str(root), "PATH": os.defpath}
 
@@ -675,6 +736,10 @@ def check(root):
             return ruminate_process_run(root, env, args, input, expected)
         result = subprocess.run([root / "skillforge", *args], cwd=root, env=env,
                                 input=input, capture_output=True, timeout=10)
+        if args[0] == "meditate-audit":
+            expected = (0 if okay else 1) if code is None else code
+            assert (expected == 0) == okay, "inconsistent audit expectation"
+            return meditate_process_output(result, expected)
         if args[0] == "reflect":
             expected = (0 if okay else 1) if code is None else code
             assert (expected == 0) == okay, "inconsistent reflect expectation"
@@ -834,6 +899,7 @@ def check(root):
     runpy.run_path(str(REPO / "scripts" / "m2_impact_cases.py"))["check"](root, path, run)
     runpy.run_path(str(REPO / "scripts" / "m3_reflect_cases.py"))["check"](root, path, run)
     runpy.run_path(str(REPO / "scripts" / "m3_ruminate_cases.py"))["check"](root, path, run)
+    runpy.run_path(str(REPO / "scripts" / "m3_meditate_cases.py"))["check"](root, path, run)
     # Existing source and version file stay untouched. Incomplete schema rejects reads.
     with closing(sqlite3.connect(path)) as db:
         db.execute("DROP TRIGGER support_project_insert")
