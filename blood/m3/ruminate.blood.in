@@ -24,9 +24,7 @@ priv fn rmp_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     a.len==b.len && a.modified.ns==b.modified.ns && a.changed.ns==b.changed.ns
 }
 
-// Only these two fixed controls, never a CLI- or manifest-selected path.
-priv fn rmp_control(name: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
-    if name!="m2.fixture" && name!="schema.sql" { return .None }
+priv fn rmp_regular(name: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
     let named: Option<std.sys.Stat> = try std.sys.Fs.lstat(name)
     let .Some(before)=named else { return .None }
     if before.kind!=.File || before.nlink!=1 || before.len>limit { return .None }
@@ -48,6 +46,12 @@ priv fn rmp_control(name: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
     let .Some(visible)=last_name else { return .None }
     if value.len()!=before.len || !rmp_same_file(first,last) || !rmp_same_file(first,visible) { return .None }
     .Some(value)
+}
+
+// Only these two fixed controls, never a CLI- or manifest-selected path.
+priv fn rmp_control(name: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    if name!="m2.fixture" && name!="schema.sql" { return .None }
+    rmp_regular(name,limit)
 }
 
 // Same 0700, owner-created root as the existing synthetic M2 harness. On
@@ -83,6 +87,33 @@ priv fn rmp_below(path: str, root: str) -> bool {
     std.text.split("$path/","/../").len()==1
 }
 
+priv fn rmp_line(raw: str) -> Option<str> {
+    let line=if std.text.ends_with(raw,"\n") { raw[0..raw.len()-1].clone() } else { raw.clone() }
+    if line=="" || std.text.split(line,"\0").len()!=1 || std.text.split(line,"\n").len()!=1 || std.text.split(line,"\r").len()!=1 { return .None }
+    .Some(line)
+}
+
+priv fn rmp_top_marker(top: str, root: str, common: str) -> bool needs { std.sys.Fs } {
+    if security_dir(top) is .None { return false }
+    let marker="$top/.git"
+    let named: Option<std.sys.Stat> = try std.sys.Fs.lstat(marker)
+    let .Some(st)=named else { return false }
+    if st.kind==.Dir { return marker==common && (security_dir(common) is .Some(_)) }
+    if st.kind!=.File || st.nlink!=1 { return false }
+    let .Some(raw)=rmp_regular(marker,4096) else { return false }
+    let .Some(line)=rmp_line(raw) else { return false }
+    if !std.text.starts_with(line,"gitdir: ") || line.len()<=8 { return false }
+    let admin=line[8..line.len()].clone()
+    if admin==common { return top==root && (security_dir(common) is .Some(_)) }
+    let parent="$common/worktrees"
+    if !rmp_below(admin,parent) || std.text.split(admin[parent.len()+1..admin.len()].clone(),"/").len()!=1 || security_dir(admin) is .None { return false }
+    let .Some(git_raw)=rmp_regular("$admin/gitdir",4096) else { return false }
+    let .Some(git_marker)=rmp_line(git_raw) else { return false }
+    let .Some(common_raw)=rmp_regular("$admin/commondir",4096) else { return false }
+    let .Some(common_marker)=rmp_line(common_raw) else { return false }
+    git_marker==marker && (common_marker=="../.." || common_marker==common)
+}
+
 priv fn rmp_scope(mut db: bsqlite.Database, project: str, runtime: str, context: str,
         now_s: i64, home: str) -> SecurityResult needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
     if !reflect_input_uuid(project) || runtime!="claude_code" { return .Denied }
@@ -93,12 +124,12 @@ priv fn rmp_scope(mut db: bsqlite.Database, project: str, runtime: str, context:
     let root=m2_text(binding,0,0)?
     let common=m2_text(binding,0,1)?
     if !rmp_below(root,home) || !rmp_below(common,home) { return .Denied }
-    if security_dir(root) is .None { return .Denied }
+    let .Some(root_st)=security_dir(root) else { return .Denied }
+    if "${root_st.dev}"!=m2_text(binding,0,2)? || "${root_st.inode}"!=m2_text(binding,0,3)? { return .Denied }
     if !security_bound_common(binding,common)? { return .Denied }
-    let git: Option<std.sys.Stat> = try std.sys.Fs.lstat("$root/.git")
-    let .Some(marker)=git else { return .Denied }
-    if marker.kind!=.Dir && !(marker.kind==.File && marker.nlink==1) { return .Denied }
+    if !rmp_top_marker(root,root,common) { return .Denied }
     if !security_revalidate(binding)? { return .Denied }
+    if !security_allowed(mut db,project,runtime,"collect","local",context,now_s)? { return .Pending }
     .Ready
 }
 
@@ -113,42 +144,143 @@ priv fn ruminate_preflight(mut db: bsqlite.Database, project: str, runtime: str,
     rmp_scope(mut db,project,runtime,context,now_ns/1000000000,home)?
 }
 
-// A malformed record must not even nominate a Git probe outside the fixture.
-// The registered root and its actual Git-listed worktrees are an upper bound;
-// security_collect still independently checks all CWD identities/membership.
-priv fn rmp_cwds(input: str, source: str, home: str, root: str) -> bool
-        needs { std.sys.Process } {
-    let .Some(frames)=rfi_frames(input,source) else { return false }
+// Only the DB-registered root is used to enumerate the worktree registry.
+priv fn rmp_roots(home: str, root: str) -> Option<Vec<str>> needs { std.sys.Process } {
     let cmd=std.sys.argv_command(["/usr/bin/git","-C",root.clone(),"worktree","list","--porcelain"])
     cmd.stdout=std.sys.Stream.Capture
     cmd.stderr=std.sys.Stream.Capture
     cmd.env=.Some(["PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"])
     let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    let .Some(output)=result else { return false }
-    if output.stdout.len()>262144 { return false }
+    let .Some(output)=result else { return .None }
+    if output.stdout.len()>262144 { return .None }
     let roots: Vec<str>=[]
     for line in std.text.split(output.stdout,"\n") {
         if !std.text.starts_with(line,"worktree ") || line.len()<=9 { continue }
         let path=line[9..line.len()]
         if !rmp_below(path,home) { continue }
-        if roots.len()>=256 { return false }
+        if roots.len()>=256 { return .None }
         roots.push(path.clone())
     }
-    if !sj_seen(roots,root) { return false }
+    if !sj_seen(roots,root) { return .None }
+    .Some(move roots)
+}
+
+priv fn rmp_clean_descendant(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(before)=security_dir(path) else { return false }
+    let entries=match try std.sys.Fs.list(path) {
+        .Ok(value) => value,
+        .Err(_) => { return false },
+    }
+    let head=false
+    let objects=false
+    let refs=false
+    let common=false
+    for e in entries {
+        let name=std.text.ascii_lower_str(e.name)
+        if name==".git" { return false }
+        if name=="head" { head=true }
+        if name=="objects" { objects=true }
+        if name=="refs" { refs=true }
+        if name=="commondir" { common=true }
+    }
+    let .Some(after)=security_dir(path) else { return false }
+    !(head && (common || (objects && refs))) && security_stat_same(before,after) && before.inode_hi==after.inode_hi
+}
+
+priv fn rmp_select_top(cwd: str, roots: Vec<str>, home: str) -> Option<str> needs { std.sys.Fs } {
+    if !rmp_below(cwd,home) { return .None }
+    for part in std.text.split(cwd,"/") { if std.text.ascii_lower_str(part)==".git" { return .None } }
+    let top=""
+    for candidate in roots {
+        if (cwd==candidate || rmp_below(cwd,candidate)) && candidate.len()>top.len() { top=candidate.clone() }
+    }
+    if top=="" || security_dir(cwd) is .None { return .None }
+    if cwd!=top {
+        let prefix=top.clone()
+        for part in std.text.split(cwd[top.len()+1..cwd.len()].clone(),"/") {
+            prefix.push("/$part")
+            if !rmp_clean_descendant(prefix) { return .None }
+        }
+    }
+    .Some(top)
+}
+
+priv fn rmp_verified_top(binding: bsqlite.RowSet, top: str, root: str, common: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let .Some(before)=security_dir(top) else { return false }
+    if !security_bound_common(binding,common)? { return false }
+    if !rmp_top_marker(top,root,common) { return false }
+    let .Some(found)=sj_git(top,"--show-toplevel") else { return false }
+    if found!=top { return false }
+    let .Some(actual)=sj_git(top,"--git-common-dir") else { return false }
+    if !security_bound_common(binding,actual)? || !security_listed(root,top) { return false }
+    let .Some(after)=security_dir(top) else { return false }
+    rmp_top_marker(top,root,common) && security_stat_same(before,after) && before.inode_hi==after.inode_hi
+}
+
+priv struct RmpCwdSnapshot {
+    path: str,
+    top: str,
+    st: std.sys.Stat,
+    top_st: std.sys.Stat,
+}
+
+// Validate original frames against the registered worktree registry. Only
+// verified tops, not input-selected descendants, are passed to Git.
+priv fn rmp_collect(mut db: bsqlite.Database, project: str, runtime: str, context: str,
+        now_s: i64, input: str, source: str, home: str, root: str) -> SecurityResult
+        needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let gate=rmp_scope(mut db,project,runtime,context,now_s,home)?
+    if !(gate is .Ready) { return gate }
+    let binding=security_binding(mut db,project)?
+    if m2_text(binding,0,0)?!=root { return .Denied }
+    let common=m2_text(binding,0,1)?
+    let .Some(frames)=rfi_frames(input,source) else { return .Denied }
+    let .Some(roots)=rmp_roots(home,root) else { return .Denied }
+    let snaps: Vec<RmpCwdSnapshot>=[]
+    let records: Vec<std.json.Value>=[]
+    let owner=false
     for rec in frames {
         if sj_true(rec,"isMeta") || sj_true(rec,"isSidechain") { continue }
         let typ=sj_text(rec,"type","")
         if typ!="user" && typ!="assistant" { continue }
         let cwd=sj_text(rec,"cwd","")
-        if cwd=="" { continue }
-        if !rmp_below(cwd,home) || std.text.split("$cwd/","/.git/").len()!=1 { return false }
-        let allowed=false
-        for top in roots {
-            if cwd==top || rmp_below(cwd,top) { allowed=true; break }
+        if cwd!="" {
+            let already=false
+            for snap in snaps { if snap.path==cwd { already=true; break } }
+            if !already {
+                if snaps.len()>=512 { return .Pending }
+                let .Some(top)=rmp_select_top(cwd,roots,home) else { return .Denied }
+                let .Some(st)=security_dir(cwd) else { return .Denied }
+                let .Some(top_st)=security_dir(top) else { return .Denied }
+                if !rmp_verified_top(binding,top,root,common)? { return .Denied }
+                if rmp_select_top(cwd,roots,home)!=.Some(top.clone()) { return .Denied }
+                let .Some(after)=security_dir(cwd) else { return .Denied }
+                let .Some(top_after)=security_dir(top) else { return .Denied }
+                if !security_stat_same(st,after) || st.inode_hi!=after.inode_hi || !security_stat_same(top_st,top_after) || top_st.inode_hi!=top_after.inode_hi { return .Denied }
+                snaps.push(RmpCwdSnapshot{path:cwd.clone(),top:top.clone(),st:st,top_st:top_st})
+            }
+            owner=true
         }
-        if !allowed { return false }
+        if !owner { return .Denied }
+        records.push(rec.clone())
     }
-    true
+    if !owner { return .Denied }
+    let compiled: Option<regex.Matcher> = try regex.Matcher.compile("\\A\\p{White_Space}+\\z",regex.CompileOptions{budget:.Runtime})
+    let .Some(blank)=compiled else { return .Pending }
+    let transcript: Option<Option<str>> = try sj_extract(records,home,blank)
+    if !(transcript is .Some(.Some(_))) { return .Denied }
+    let live=rmp_scope(mut db,project,runtime,context,now_s,home)?
+    if !(live is .Ready) { return live }
+    let .Some(fresh)=rmp_roots(home,root) else { return .Denied }
+    for snap in snaps {
+        if rmp_select_top(snap.path,fresh,home)!=.Some(snap.top.clone()) { return .Denied }
+        if !rmp_verified_top(binding,snap.top,root,common)? { return .Denied }
+        if rmp_select_top(snap.path,fresh,home)!=.Some(snap.top.clone()) { return .Denied }
+        let .Some(st)=security_dir(snap.path) else { return .Denied }
+        let .Some(top_st)=security_dir(snap.top) else { return .Denied }
+        if !security_stat_same(st,snap.st) || st.inode_hi!=snap.st.inode_hi || !security_stat_same(top_st,snap.top_st) || top_st.inode_hi!=snap.top_st.inode_hi { return .Denied }
+    }
+    rmp_scope(mut db,project,runtime,context,now_s,home)?
 }
 
 priv fn rmp_start(input: str, start: u64) -> bool {
@@ -171,10 +303,10 @@ priv fn rmp_inspect(mut db: bsqlite.Database, project: str, runtime: str, contex
         .ReadError => { return "read_error" },
     }
     if input.len()!=entry.length { return "read_error" }
-    let result=if !rmp_start(input,start) || !rmp_cwds(input,entry.source,home,root) ||
+    let result=if !rmp_start(input,start) ||
                   !(reflect_input(input,entry.source) is .Some(_)) { "rejected" }
         else {
-            match security_collect(mut db,project,runtime,context,now_s,input,home)? {
+            match rmp_collect(mut db,project,runtime,context,now_s,input,entry.source,home,root)? {
                 .Ready => "eligible",
                 .Denied => "rejected",
                 .Pending => "pending",
@@ -216,6 +348,13 @@ priv fn rmp_snapshot(mut db: bsqlite.Database, mut watch: bsqlite.Database, proj
         // authority separately immediately before opening the next fixture leaf.
         let live=rmp_scope(mut watch,project,runtime,context,now_s,home)?
         if !(live is .Ready) { draft.status=reflect_not_ready(live); return draft }
+        let current=ruminate_history(mut watch,project,runtime,entry,now_s)?
+        if current.status!="eligible" || current.start!=h.start || current.event_known!=h.event_known || current.already_reflected!=h.already_reflected {
+            draft.status="pending"; return draft
+        }
+        if !security_allowed(mut watch,project,runtime,"collect","local",context,now_s)? {
+            draft.status="pending"; return draft
+        }
         let result=rmp_inspect(mut db,project,runtime,context,now_s,home,root,entry,h.start)?
         if result=="read_error" { draft.read_errors=draft.read_errors+1; continue }
         if result=="rejected" { draft.rejected=draft.rejected+1; continue }
@@ -229,16 +368,14 @@ priv fn rmp_snapshot(mut db: bsqlite.Database, mut watch: bsqlite.Database, proj
 }
 
 priv fn rmp_report(draft: RmpDraft, mode: str, consent: str, cap: i64, used: i64,
-        recipient: str) -> str needs { std.sys.Fs } {
+        recipient: str) -> str {
     let effective=ruminate_budget(cap,0)
     let remaining=ruminate_budget(cap,used)
     let days=ruminate_days(draft.estimated,effective)
     let out="ruminate/1\nmode\t$mode\nrecipient\t$recipient\nconsent\t$consent"
     out.push("\nbudget\t$effective\t$used\t$remaining\nestimate\t${draft.estimated}\t$days\nstatus\t${draft.status}")
-    let errors=draft.read_errors
     let seen: Vec<str>=[]
     for pick in draft.picks {
-        if !ruminate_stable(pick.entry) { errors=errors+1; continue }
         let e=pick.entry
         let key="${e.task}:${e.incident}"
         // "known" includes an earlier emitted row for the same pair. "reflected"
@@ -248,7 +385,7 @@ priv fn rmp_report(draft: RmpDraft, mode: str, consent: str, cap: i64, used: i64
         out.push("\ncandidate\t${e.source}\t${e.task}\t${e.incident}\t${pick.start}\t${e.length}\t$event\t$receipt")
         seen.push(key)
     }
-    out.push("\ncounts\t${draft.completed}\t${draft.rejected}\t$errors\t${draft.suppressed}\t${draft.pending}")
+    out.push("\ncounts\t${draft.completed}\t${draft.rejected}\t${draft.read_errors}\t${draft.suppressed}\t${draft.pending}")
     out
 }
 
@@ -298,9 +435,13 @@ pub fn memory_ruminate(mut db: bsqlite.Database, project: str, runtime: str, con
         .Err(error) => { let _=watch.exec("ROLLBACK")?; fail error },
     }
     if recheck!="ready" { return recheck }
-    let output=rmp_report(draft,mode,consent,cap,used,recipient)
+    let output=rmp_report(draft.clone(),mode,consent,cap,used,recipient)
     let last=ruminate_preflight(mut watch,project,runtime,context,mode,consent,now_ns,cap,used,recipient,home)?
     if !(last is .Ready) { return reflect_not_ready(last) }
+    for pick in draft.picks {
+        if !ruminate_stable(pick.entry) { return "pending" }
+    }
+    if !security_allowed(mut watch,project,runtime,"collect","local",context,now_ns/1000000000)? { return "pending" }
     if rmp_wal_stamp()!=wal { return "pending" }
     output
 }

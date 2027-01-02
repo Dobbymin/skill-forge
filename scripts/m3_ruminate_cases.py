@@ -147,6 +147,19 @@ def stop_group(p):
     p.wait(timeout=5)
 
 
+def check_normal_worktrees(repo, stage, put, plan, can, env):
+    normal_child = repo / "ordinary-child"
+    normal_child.mkdir(mode=0o700)
+    child = put(entry(900), cwd=normal_child)
+    plan("registered ordinary child", [child], wire(1, [can(child)]))
+    normal_link = stage / "ordinary-linked"
+    subprocess.run(["/usr/bin/git", "-C", str(repo), "worktree", "add",
+                    "--detach", "-q", str(normal_link), "HEAD"],
+                   env=env, cwd=repo, check=True, capture_output=True, timeout=15)
+    linked_control = put(entry(901), cwd=normal_link)
+    plan("registered ordinary linked worktree", [linked_control], wire(1, [can(linked_control)]))
+
+
 def check(root, path, run):
     _M["guarded"](root, path)
     env = {"HOME": str(root), "PATH": os.defpath}
@@ -229,6 +242,7 @@ def check(root, path, run):
     plan("other grants do not authorize collection", [lo], "pending", raw=b"not JSON")
     grant("r41-local")
     secure(line(lo, repo))
+    check_normal_worktrees(repo, stage, put, plan, can, env)
     plan("temporary context mismatch", [lo], "pending", ctx="other")
     plan("expired M2 grant (seconds vs ns)", [lo], "pending", now=NOW+S)
     plan("unregistered project", [], "denied", project=uid(9999))
