@@ -31,8 +31,22 @@ priv fn fixture_ids(rows: bsqlite.RowSet) -> str fails { bsqlite.Error } {
     output
 }
 
+// Read one sentinel byte past the hard limit. Never accept a valid prefix
+// of a longer capture, print the input, or take a session-log path.
+priv fn fixture_reflect_payload() -> str needs { std.sys.Stdio } fails { bsqlite.Error } {
+    let bytes=match try std.sys.Stdio.read_all_bytes(4194305) {
+        .Ok(data) => data,
+        .Err(_) => { fail bsqlite.Error.Usage },
+    }
+    if bytes.len()>4194304 { fail bsqlite.Error.Usage }
+    match try std.text.from_utf8_slice(bytes.view_of()) {
+        .Ok(value) => value,
+        .Err(_) => { fail bsqlite.Error.Usage },
+    }
+}
+
 // Synthetic driver. No arguments select a database path or arbitrary SQL.
-priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { bsqlite.Error } {
     if args.len() < 1 { fail bsqlite.Error.Usage }
     let reader = args[0]=="impact-plan" || args[0]=="impact-recheck" || args[0]=="suppress-check"
     if args[0] != "init" {
@@ -48,6 +62,16 @@ priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str nee
     }
     memory_configure(mut db)?
     memory_validate(mut db, schema)?
+    if args[0]=="reflect" {
+        if args.len()!=9 { fail bsqlite.Error.Usage }
+        let .Some(home)=std.sys.Env.var("HOME") else { fail bsqlite.Error.Usage }
+        if home!=args[8] { fail bsqlite.Error.Usage }
+        let now=fixture_i64(args[7])?
+        let scope=reflect_preflight(mut db,args[1],args[2],args[3],args[4],args[5],args[6],now,home)?
+        if !(scope is .Ready) { return reflect_not_ready(scope) }
+        let input=fixture_reflect_payload()?
+        return memory_reflect(mut db,args[1],args[2],args[3],args[4],args[5],args[6],now,input,home)?
+    }
     if args[0] == "replace-probe" && args.len() == 1 {
         for sql in [
             "INSERT OR REPLACE INTO session SELECT id,project_id,runtime,source_id,'00000000000000000001',result FROM session WHERE id='sa'",

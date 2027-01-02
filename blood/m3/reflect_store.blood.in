@@ -1,0 +1,180 @@
+namespace skillforge
+
+// Only canonical host keys and already registered, non-path identity handles
+// may be copied into foreign keys. Never inspect or rewrite an evidence summary.
+priv fn reflect_store_handle(id: str) -> bool {
+    if id=="" || id.len()>512 || id.len()!=std.text.char_count(id) { return false }
+    for i in 0..id.len() {
+        let c=id[i..i+1]
+        if (c<"0" || c>"9") && (c<"A" || c>"Z") && (c<"a" || c>"z") &&
+           c!="-" && c!="_" && c!="." && c!=":" { return false }
+    }
+    true
+}
+
+priv fn reflect_action_known(code: str) -> bool {
+    for allowed in [
+        "verify_generated_before_deploy","pkg_npm_to_pnpm","pkg_npm_to_yarn","pkg_npm_to_bun",
+        "pkg_pnpm_to_npm","pkg_pnpm_to_yarn","pkg_pnpm_to_bun","pkg_yarn_to_npm",
+        "pkg_yarn_to_pnpm","pkg_yarn_to_bun","pkg_bun_to_npm","pkg_bun_to_pnpm",
+        "pkg_bun_to_yarn"
+    ] {
+        if code==allowed { return true }
+    }
+    false
+}
+
+priv fn reflect_store_shape(c: ReflectCandidate) -> bool {
+    if c.actor!="user" || !reflect_input_uuid(c.source_ref) ||
+       (c.target!="project" && c.target!="file" && c.target!="unknown") { return false }
+    if c.kind=="correction" {
+        let recognized=reflect_action_known(c.action_code)
+        return (recognized || c.action_code=="unknown") && c.category=="direct_correction" && c.resolution_ref=="" && !c.verified &&
+            (c.duration=="persistent" || c.duration=="one_time" || c.duration=="unknown") &&
+            c.known==(recognized && c.duration=="persistent" && c.target=="project")
+    }
+    if c.kind!="failure" || c.duration!="unknown" || c.action_code!=c.category { return false }
+    if c.category=="reported_failure" { return c.resolution_ref=="" && !c.known && !c.verified }
+    c.category=="resolved_failure" && c.target=="project" && c.known && c.verified &&
+        reflect_input_uuid(c.resolution_ref) && c.resolution_ref!=c.source_ref
+}
+
+priv fn reflect_store_same_fact(rows: bsqlite.RowSet, i: u64, c: ReflectCandidate) -> bool fails { bsqlite.Error } {
+    m2_text(rows,i,0)?==c.category && m2_text(rows,i,1)?==c.kind &&
+    m2_text(rows,i,2)?==c.actor && m2_text(rows,i,3)?==c.duration && m2_text(rows,i,4)?==c.target &&
+    m2_bool(rows,i,6)?==c.known && m2_bool(rows,i,7)?==c.verified && m2_text(rows,i,8)?==c.action_code
+}
+priv fn reflect_store_same(rows: bsqlite.RowSet, i: u64, c: ReflectCandidate) -> bool fails { bsqlite.Error } {
+    reflect_store_same_fact(rows,i,c)? && m2_text(rows,i,5)?==c.resolution_ref
+}
+priv fn reflect_store_confirmation(hints: Vec<ReflectConfirmation>, id: str, parent: str) -> bool {
+    let count=0u64
+    for hint in hints {
+        if hint.id!=id { continue }
+        if hint.parent!=parent { return false }
+        count=count+1
+    }
+    count==1
+}
+priv fn reflect_store_reconcile(mut db: bsqlite.Database, project: str, session: str,
+        observed: Vec<str>, errors: Vec<str>, confirmations: Vec<ReflectConfirmation>,
+        candidates: Vec<ReflectCandidate>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(session)]
+    let old=db.query_params("SELECT c.category,c.kind,c.actor,c.duration,c.target,c.resolution_ref,c.known,c.verified,c.action_code,c.source_ref FROM evidence e JOIN reflect_candidate c ON c.evidence_id=e.id WHERE e.project_id=?1 AND e.session_id=?2 LIMIT 4097",scope.view_of())?
+    if old.len()>4096 { return false }
+    for i in 0..old.len() {
+        let source=m2_text(old,i,9)?
+        let source_present=sj_seen(observed,source)
+        let resolution=m2_text(old,i,5)?
+        let resolved=m2_text(old,i,0)?=="resolved_failure"
+        let resolution_present=resolved && sj_seen(observed,resolution)
+        if resolved {
+            if source_present && !sj_seen(errors,source) { fail bsqlite.Error.Constraint }
+            if resolution_present && !reflect_store_confirmation(confirmations,resolution,source) { fail bsqlite.Error.Constraint }
+            if !source_present || !resolution_present { continue }
+        } else if !source_present { continue }
+        let matches=0u64
+        for candidate in candidates {
+            if candidate.source_ref!=source { continue }
+            if !reflect_store_same(old,i,candidate)? { fail bsqlite.Error.Constraint }
+            matches=matches+1
+        }
+        if matches!=1 { fail bsqlite.Error.Constraint }
+    }
+    true
+}
+
+// Already inside the authorized caller's immediate transaction. Any conflict
+// must escape that transaction, including a conflict after an earlier insert.
+priv fn reflect_store_receipt(mut db: bsqlite.Database, evidence: str, observed: Vec<str>, c: ReflectCandidate)
+        -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(c.source_ref)]
+    let old=db.query_params("SELECT category,kind,actor,duration,target,resolution_ref,known,verified,action_code FROM reflect_candidate WHERE evidence_id=? AND source_ref=?",key.view_of())?
+    if !old.is_empty() {
+        if old.len()!=1 { fail bsqlite.Error.Corrupt }
+        if reflect_store_same(old,0,c)? { return false }
+        // Same evidence and source, exact normalized failure fact. Only the
+        // absent original human witness may differ; the caller already checked
+        // both observed new witnesses. Never replace or append a receipt.
+        let original=m2_text(old,0,5)?
+        if c.category!="resolved_failure" || original=="" || sj_seen(observed,original) ||
+           !reflect_store_same_fact(old,0,c)? { fail bsqlite.Error.Constraint }
+        let alternate: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(c.resolution_ref)]
+        if !db.query_params("SELECT 1 FROM reflect_candidate r JOIN evidence e ON e.id=r.evidence_id JOIN evidence n ON n.id=?1 AND n.project_id=e.project_id AND n.session_id=e.session_id WHERE r.source_ref=?2 OR r.resolution_ref=?2 LIMIT 1",alternate.view_of())?.is_empty() { fail bsqlite.Error.Constraint }
+        return false
+    }
+    let row: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(c.source_ref),
+        bsqlite.OwnedVal.text(c.category),bsqlite.OwnedVal.text(c.kind),bsqlite.OwnedVal.text(c.actor),
+        bsqlite.OwnedVal.text(c.duration),bsqlite.OwnedVal.text(c.target),bsqlite.OwnedVal.text(c.resolution_ref),
+        bsqlite.OwnedVal.bool(c.known),bsqlite.OwnedVal.bool(c.verified),bsqlite.OwnedVal.text(c.action_code)]
+    if db.exec_params("INSERT INTO reflect_candidate(evidence_id,source_ref,category,kind,actor,duration,target,resolution_ref,known,verified,action_code) VALUES(?,?,?,?,?,?,?,?,?,?,?)",row.view_of())?!=1 { fail bsqlite.Error.Constraint }
+    true
+}
+
+// No candidate, event or evidence is inserted until the complete batch has
+// valid shape and the exact (project,runtime,source) registration is found.
+// This private inner boundary cannot acquire permissions, advance an offset,
+// write support, create a memory item, or activate a version.
+priv fn reflect_store_inside(mut db: bsqlite.Database, project: str, runtime: str, source: str,
+        task: str, incident: str, now: i64, observed: Vec<str>, errors: Vec<str>,
+        confirmations: Vec<ReflectConfirmation>, candidates: Vec<ReflectCandidate>)
+        -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now<0 || runtime!="claude_code" || !reflect_input_uuid(project) || !reflect_input_uuid(source) ||
+       !graph_hex64(task) || !graph_hex64(incident) { return "denied" }
+    if observed.len()>1024 || errors.len()>512 || confirmations.len()>512 || candidates.len()>512 { return "pending" }
+    for id in observed { if !reflect_input_uuid(id) { return "denied" } }
+    for id in errors { if !sj_seen(observed,id) { return "denied" } }
+    for hint in confirmations {
+        if !sj_seen(observed,hint.id) || !reflect_input_uuid(hint.parent) || hint.id==hint.parent { return "denied" }
+    }
+    for c in candidates {
+        if !reflect_store_shape(c) || !sj_seen(observed,c.source_ref) { return "denied" }
+        if c.category=="resolved_failure" && (!sj_seen(errors,c.source_ref) || !sj_seen(observed,c.resolution_ref) ||
+            !reflect_store_confirmation(confirmations,c.resolution_ref,c.source_ref)) { return "denied" }
+    }
+    let who: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),
+        bsqlite.OwnedVal.text(source),bsqlite.OwnedVal.Int(now)]
+    let owner=db.query_params("SELECT s.id FROM session s JOIN project p ON p.id=s.project_id WHERE s.project_id=?1 AND s.runtime=?2 AND s.source_id=?3 AND p.registered_at<=?4",who.view_of())?
+    if owner.len()!=1 { return "denied" }
+    let session=m2_text(owner,0,0)?
+    if !reflect_store_handle(session) { return "denied" }
+    if !reflect_store_reconcile(mut db,project,session,observed,errors,confirmations,candidates)? { return "pending" }
+    if candidates.is_empty() { return "pending" }
+
+    let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(task),bsqlite.OwnedVal.text(incident)]
+    let events=db.query_params("SELECT id FROM event WHERE project_id=? AND task_key=? AND incident_key=?",key.view_of())?
+    if events.len()>1 { fail bsqlite.Error.Corrupt }
+    let event=if events.is_empty() { "reflect:event:${project}:${task}:${incident}" } else { m2_text(events,0,0)? }
+    if !reflect_store_handle(event) { return "denied" }
+    // Join by the natural key even if someone pre-populated our suggested ID
+    // under a different natural key. An ID collision must fail, never rebind.
+    let pair: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(session),
+        bsqlite.OwnedVal.text(task),bsqlite.OwnedVal.text(incident)]
+    let proofs=db.query_params("SELECT e.id,e.observed_at,coalesce(a.archived_at,-1),coalesce(x.marked_at,-1) FROM evidence e JOIN event v ON v.id=e.event_id AND v.project_id=e.project_id LEFT JOIN evidence_archive a ON a.evidence_id=e.id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id WHERE e.project_id=?1 AND e.session_id=?2 AND v.task_key=?3 AND v.incident_key=?4",pair.view_of())?
+    if proofs.len()>1 { fail bsqlite.Error.Corrupt }
+    if !proofs.is_empty() {
+        if m2_int(proofs,0,1)?>now || m2_int(proofs,0,2)?>=0 || m2_int(proofs,0,3)?>=0 { return "pending" }
+    }
+    let evidence=if proofs.is_empty() { "reflect:evidence:${project}:${runtime}:${source}:${task}:${incident}" } else { m2_text(proofs,0,0)? }
+    if !reflect_store_handle(evidence) { return "denied" }
+
+    if events.is_empty() {
+        let row: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(event),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(task),bsqlite.OwnedVal.text(incident)]
+        if db.exec_params("INSERT INTO event(id,project_id,task_key,incident_key) VALUES(?,?,?,?)",row.view_of())?!=1 { fail bsqlite.Error.Constraint }
+    }
+    if proofs.is_empty() {
+        let row: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(session),bsqlite.OwnedVal.text(event),bsqlite.OwnedVal.Int(now)]
+        if db.exec_params("INSERT INTO evidence(id,project_id,session_id,event_id,summary,observed_at) VALUES(?,?,?,?,'reflect:current-session',?)",row.view_of())?!=1 { fail bsqlite.Error.Constraint }
+    }
+    let changed=false
+    let known=false
+    for c in candidates {
+        if reflect_store_receipt(mut db,evidence,observed,c)? {
+            changed=true
+            if c.known { known=true }
+        }
+    }
+    if known { return "recorded" }
+    if changed { return "candidate" }
+    "existing"
+}

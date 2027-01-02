@@ -14,12 +14,53 @@ REPO = Path(__file__).resolve().parents[1]
 A, B, C, D = (f"00000000-0000-4000-8000-{n:012x}" for n in range(1, 5))
 DIGEST = hashlib.sha256(b"fixture body").hexdigest()
 
+REFLECT_OUTPUTS = {b"recorded", b"candidate", b"existing", b"pending", b"denied"}
+REFLECT_ERRORS = {1: b"M2 storage rejected operation\n", 4: b"M2 storage busy; defer request\n"}
+
+
+def reflect_process_output(result, expected_code):
+    assert expected_code in (0, 1, 4), "invalid expected reflect status"
+    assert result.returncode == expected_code, "unexpected reflect exit status"
+    if expected_code == 0:
+        assert result.stdout in REFLECT_OUTPUTS, "unexpected reflect stdout"
+        assert result.stderr == b"", "unexpected reflect stderr"
+    else:
+        assert result.stdout == b"", "failed reflect emitted stdout"
+        assert result.stderr == REFLECT_ERRORS[expected_code], "unexpected reflect error diagnostic"
+    return result.stdout.decode("ascii")
+
+
+def check_reflect_process_validator():
+    def fake(rc, stdout, stderr):
+        return subprocess.CompletedProcess(["synthetic-reflect-validator"], rc, stdout, stderr)
+    assert reflect_process_output(fake(0, b"pending", b""), 0) == "pending"
+    for code, message in REFLECT_ERRORS.items():
+        assert reflect_process_output(fake(code, b"", message), code) == ""
+    # An arbitrary crash or raw output is not a successful negative test.
+    for expected, result in (
+            (1, fake(-9, b"", b"")), (1, fake(2, b"", b"")),
+            (4, fake(1, b"", REFLECT_ERRORS[1])),
+            (1, fake(1, b"", b"SYNTHETIC_UNEXPECTED_DIAGNOSTIC")),
+            (1, fake(1, b"pending", REFLECT_ERRORS[1])),
+            (0, fake(0, b"pending", b"SYNTHETIC_UNEXPECTED_DIAGNOSTIC")),
+            (0, fake(0, b"SYNTHETIC_UNEXPECTED_OUTPUT", b""))):
+        try:
+            reflect_process_output(result, expected)
+        except AssertionError as error:
+            assert "SYNTHETIC_UNEXPECTED" not in str(error)
+        else:
+            raise AssertionError("reflect negative-test checker accepted a false result")
+
 
 def build(root):
     source = REPO / "blood"
     for name, target in (("model.blood.in", "model.blood"), ("driver.blood.in", "main.blood"),
                          ("activation.blood.in", "activation.blood"), ("lifecycle.blood.in", "lifecycle.blood"), ("security.blood.in", "security.blood"), ("graph.blood.in", "graph.blood"), ("suppression.blood.in", "suppression.blood"), ("impact.blood.in", "impact.blood"), ("schema.sql", "schema.sql")):
         shutil.copyfile(source / "m2" / name, root / target)
+    for name in ("reflect_input", "reflect_classify", "reflect_store", "reflect"):
+        shutil.copyfile(source / "m3" / (name + ".blood.in"), root / (name + ".blood"))
+    schema = root / "schema.sql"
+    schema.write_bytes(schema.read_bytes() + (source / "m3" / "reflect.sql").read_bytes())
     for name in ("session.blood", "redact.blood"):
         shutil.copyfile(source / name, root / name)
     manifest = (source / "package.blood").read_text().replace(
@@ -547,12 +588,17 @@ def check_security(root, path, run):
 
 
 def check(root):
+    check_reflect_process_validator()
     build(root)
     env = {"HOME": str(root), "PATH": os.defpath}
 
     def run(*args, okay=True, code=None, input=None):
         result = subprocess.run([root / "skillforge", *args], cwd=root, env=env,
                                 input=input, capture_output=True, timeout=10)
+        if args[0] == "reflect":
+            expected = (0 if okay else 1) if code is None else code
+            assert (expected == 0) == okay, "inconsistent reflect expectation"
+            return reflect_process_output(result, expected)
         assert (result.returncode == 0) == okay, (args, result.returncode, result.stderr)
         if code is not None:
             assert result.returncode == code, (args, result.returncode, result.stderr)
@@ -706,6 +752,7 @@ def check(root):
     check_lifecycle(path, run)
     check_security(root, path, run)
     runpy.run_path(str(REPO / "scripts" / "m2_impact_cases.py"))["check"](root, path, run)
+    runpy.run_path(str(REPO / "scripts" / "m3_reflect_cases.py"))["check"](root, path, run)
     # Existing source and version file stay untouched. Incomplete schema rejects reads.
     with closing(sqlite3.connect(path)) as db:
         db.execute("DROP TRIGGER support_project_insert")

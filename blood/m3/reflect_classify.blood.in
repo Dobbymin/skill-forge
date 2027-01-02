@@ -1,0 +1,218 @@
+namespace skillforge
+
+// A local observation, not an installed skill, activation vote, or permission.
+// The source stays in the authorized session; no words or paths leave this adapter.
+pub struct ReflectCandidate {
+    pub kind: str,
+    pub actor: str,
+    pub duration: str,
+    pub target: str,
+    pub source_ref: str,
+    pub resolution_ref: str,
+    pub category: str,
+    pub action_code: str,
+    pub known: bool,
+    pub verified: bool,
+}
+
+// A hint ties an actually observed exact human confirmation to its native
+// parent when a partial capture omits the earlier tool pair. It is solely
+// for reconciling an existing receipt, never a substitute for an error.
+pub struct ReflectConfirmation {
+    pub id: str,
+    pub parent: str,
+}
+
+pub struct ReflectAnalysis {
+    pub candidates: Vec<ReflectCandidate>,
+    pub confirmations: Vec<ReflectConfirmation>,
+}
+
+// Only explicit current scope/duration expressions. Other projects, paths,
+// negations, quotations and unmatched tails cannot be inferred from keywords.
+priv fn rc_frame(input: str) -> (str,str,str) {
+    let body=input.clone()
+    let duration="unknown"
+    let target="unknown"
+    for step in 0..2 {
+        let changed=false
+        if duration=="unknown" {
+            for (prefix,code) in [("앞으로 ","persistent"),("항상 ","persistent"),("이번 한 번만 ","one_time"),("이번만 ","one_time"),
+                                  ("from now on, ","persistent"),("always ","persistent"),("just this once, ","one_time"),("this time only, ","one_time")] {
+                if std.text.starts_with(body,prefix) {
+                    body=body[prefix.len()..body.len()].clone(); duration=code.clone(); changed=true; break
+                }
+            }
+        }
+        if target=="unknown" {
+            for (prefix,code) in [("이 프로젝트에서는 ","project"),("이 프로젝트에서 ","project"),("현재 프로젝트에서는 ","project"),
+                                  ("이 파일에서는 ","file"),("이 파일에서 ","file"),("in this project, ","project"),("for this project, ","project"),
+                                  ("in this file, ","file"),("for this file, ","file")] {
+                if std.text.starts_with(body,prefix) {
+                    body=body[prefix.len()..body.len()].clone(); target=code.clone(); changed=true; break
+                }
+            }
+        }
+        if !changed { break }
+    }
+    if target=="unknown" {
+        for (suffix,code) in [(" in this project","project"),(" in this file","file")] {
+            if std.text.ends_with(body,suffix) {
+                body=body[0..body.len()-suffix.len()].clone(); target=code.clone(); break
+            }
+        }
+    }
+    (move body,move duration,move target)
+}
+
+priv fn rc_pair(old: str, next: str, atom: regex.Matcher) -> Option<str> {
+    if old==next || atom.captures_all(old).is_empty() || atom.captures_all(next).is_empty() { return .None }
+    for (a,b,code) in [("npm","pnpm","pkg_npm_to_pnpm"),("npm","yarn","pkg_npm_to_yarn"),("npm","bun","pkg_npm_to_bun"),
+                       ("pnpm","npm","pkg_pnpm_to_npm"),("pnpm","yarn","pkg_pnpm_to_yarn"),("pnpm","bun","pkg_pnpm_to_bun"),
+                       ("yarn","npm","pkg_yarn_to_npm"),("yarn","pnpm","pkg_yarn_to_pnpm"),("yarn","bun","pkg_yarn_to_bun"),
+                       ("bun","npm","pkg_bun_to_npm"),("bun","pnpm","pkg_bun_to_pnpm"),("bun","yarn","pkg_bun_to_yarn")] {
+        if old==a && next==b { return .Some(code.clone()) }
+    }
+    .Some("unknown")
+}
+
+// A closed grammar and code whitelist. Unknown operands are candidate-only.
+// Never persist arbitrary operands even when the grammar matches.
+priv fn rc_correction(body: str, atom: regex.Matcher) -> Option<str> {
+    for exact in ["배포 전에 생성 파일을 확인해 줘","배포 전에 생성 파일을 먼저 확인해 줘","배포 전에 생성된 파일을 확인해 줘",
+                  "배포 전에 생성된 파일을 먼저 확인해 줘","check the generated files before deployment"] {
+        if body==exact { return .Some("verify_generated_before_deploy") }
+    }
+    let en=std.text.split(body," instead of ")
+    if en.len()==2 && std.text.starts_with(en[0],"use ") {
+        return rc_pair(en[1],en[0][4..en[0].len()],atom)
+    }
+    let ko=std.text.split(body," 대신 ")
+    if ko.len()!=2 { return .None }
+    for suffix in ["을 사용해 줘","를 사용해 줘","을 사용해줘","를 사용해줘","을 사용해 주세요","를 사용해 주세요","을 써 줘","를 써 줘"] {
+        if std.text.ends_with(ko[1],suffix) {
+            return rc_pair(ko[0],ko[1][0..ko[1].len()-suffix.len()],atom)
+        }
+    }
+    .None
+}
+
+priv fn rc_report(body: str) -> bool {
+    for exact in ["테스트가 실패했어","오류가 발생했어","같은 오류를 재현했어","오류를 직접 재현했어",
+                  "the test failed","i reproduced the error","i reproduced the same error"] {
+        if body==exact { return true }
+    }
+    false
+}
+
+priv fn rc_unspecified(body: str) -> bool {
+    for exact in ["그 부분을 수정해 줘","그 부분을 변경해 줘","그 부분만 수정해 줘","방금 말한 부분을 수정해 줘","수정해 줘","변경해 줘","please correct that part","please change that part"] {
+        if body==exact { return true }
+    }
+    false
+}
+
+// Exact first-person observation of a cause, fix, and outcome in this project.
+// 'verified' here records the human confirmation, not an independent test run.
+priv fn rc_confirmation(text: str) -> bool {
+    text=="원인을 직접 확인했고 수정 후 이 프로젝트에서 같은 오류가 재현되지 않는 것을 확인했어" ||
+    text=="i confirmed the cause, fixed it, and verified the same error no longer occurs in this project"
+}
+
+// A provider tool id is only a transient join. The persisted identity is the
+// actual error message UUID, never that provider id, an inferred neighbor or
+// a model's assertion. Multiple results in one outer record are ambiguous.
+priv fn rc_observed_error(turns: Vec<ReflectTurn>, pos: u64) -> Option<str> {
+    let parent=turns[pos].ref_id.clone()
+    if !reflect_input_uuid(parent) || parent==turns[pos].id { return .None }
+    let found=turns.len()
+    for i in 0..turns.len() {
+        if turns[i].id!=parent { continue }
+        if i>=pos || found!=turns.len() || turns[i].kind!="tool_error" { return .None }
+        found=i
+    }
+    if found==turns.len() { return .None }
+    let call=turns[found].ref_id.clone()
+    if call=="" || call.len()>128 { return .None }
+    let uses=0u64
+    let results=0u64
+    for i in 0..turns.len() {
+        if turns[i].ref_id!=call { continue }
+        if turns[i].kind=="tool_use" {
+            if i>=found || turns[i].id==parent { return .None }
+            uses=uses+1
+        } else if turns[i].kind=="tool_error" || turns[i].kind=="tool_ok" { results=results+1 }
+    }
+    if uses!=1 || results!=1 { return .None }
+    .Some(move parent)
+}
+
+pub fn reflect_candidates(turns: Vec<ReflectTurn>, home: str) -> Option<ReflectAnalysis> {
+    let output: Vec<ReflectCandidate> = []
+    let confirmations: Vec<ReflectConfirmation> = []
+    if turns.len()>512 { return .None }
+    let parts: Vec<str> = []
+    let size=0u64
+    for t in turns {
+        if !reflect_input_uuid(t.id) { return .None }
+        if t.kind!="human" {
+            if t.text!="" || (t.kind!="assistant" && t.kind!="quoted" && t.kind!="tool_use" && t.kind!="tool_error" && t.kind!="tool_ok") { return .None }
+            continue
+        }
+        // No prefix-only classification. Unknown/oversize snapshots defer;
+        // the parser never flattens mixed/multiline pasted content to human.
+        if t.text=="" || t.text.len()>4096 || t.text.len()>32768-size || parts.len()>=64 ||
+           std.text.split(t.text,"\n").len()!=1 || std.text.split(t.text,"\r").len()!=1 { return .None }
+        size=size+t.text.len(); parts.push(t.text.clone())
+    }
+    if parts.is_empty() { return .Some(ReflectAnalysis{candidates:move output,confirmations:move confirmations}) }
+    parts.push("[reflect-complete]")
+    // One pass over ALL human fragments before interpreting any text. The
+    // mask can withhold a split credential or collapse a multiline secret;
+    // never realign the resulting rows by guessing or classify an unsafe tail.
+    let .Some(masked)=security_mask_summary(parts,home,65536) else { return .None }
+    if masked=="[REDACTED_SPLIT]" { return .None }
+    let safe=std.text.split(masked,"\n")
+    if safe.len()!=parts.len() || safe[safe.len()-1]!="[reflect-complete]" { return .None }
+    let compiled: Option<regex.Matcher> = try regex.Matcher.compile("\\A[0-9a-z가-힣][0-9a-z가-힣_-]{0,31}\\z",regex.CompileOptions{budget:.Runtime})
+    let .Some(atom)=compiled else { return .None }
+    let n=0u64
+    for i in 0..turns.len() {
+        let t=turns[i]
+        if t.kind!="human" { continue }
+        let line=std.text.ascii_lower_str(std.text.trim(safe[n])); n=n+1
+        if std.text.ends_with(line,".") { line=line[0..line.len()-1].clone() }
+        if rc_confirmation(line) {
+            // Exact text was interpreted only after the complete masking pass;
+            // a canonical parent hint does not prove an observed error exists.
+            if !reflect_input_uuid(t.ref_id) || t.ref_id==t.id { continue }
+            confirmations.push(ReflectConfirmation{id:t.id.clone(),parent:t.ref_id.clone()})
+            let .Some(error_id)=rc_observed_error(turns,i) else { continue }
+            let prior=false
+            for previous in output { if previous.source_ref==error_id { prior=true; break } }
+            if !prior {
+                output.push(ReflectCandidate{kind:"failure",actor:"user",duration:"unknown",target:"project",source_ref:move error_id,
+                    resolution_ref:t.id.clone(),category:"resolved_failure",action_code:"resolved_failure",known:true,verified:true})
+            }
+            continue
+        }
+        let marked=false
+        for prefix in ["아니, ","정정할게, ","정정할게: ","정정할게. ","no, ","correction: "] {
+            if std.text.starts_with(line,prefix) {
+                line=line[prefix.len()..line.len()].clone(); marked=true; break
+            }
+        }
+        let (body,duration,target)=rc_frame(line)
+        let action = rc_correction(body,atom)
+        if action is .Some(_) || (marked && rc_unspecified(body)) {
+            let code=action ?? "unknown"
+            let known=code!="unknown" && duration=="persistent" && target=="project"
+            output.push(ReflectCandidate{kind:"correction",actor:"user",duration:duration.clone(),target:target.clone(),source_ref:t.id.clone(),
+                resolution_ref:"",category:"direct_correction",action_code:move code,known:known,verified:false})
+        } else if duration=="unknown" && rc_report(body) {
+            output.push(ReflectCandidate{kind:"failure",actor:"user",duration:"unknown",target:target.clone(),source_ref:t.id.clone(),
+                resolution_ref:"",category:"reported_failure",action_code:"reported_failure",known:false,verified:false})
+        }
+    }
+    .Some(ReflectAnalysis{candidates:move output,confirmations:move confirmations})
+}

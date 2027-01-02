@@ -1,0 +1,86 @@
+namespace skillforge
+
+// Host envelope, not transcript metadata. A standing M2 collection permission
+// may use the empty context; a temporary one must match its exact context.
+priv fn reflect_preflight(mut db: bsqlite.Database, project: str, runtime: str, source: str,
+        context: str, task: str, incident: str, now: i64, home: str) -> SecurityResult
+        needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !reflect_input_uuid(project) || !reflect_input_uuid(source) ||
+       !graph_hex64(task) || !graph_hex64(incident) || now<0 ||
+       context.len()>4096 || std.text.split(context,"\0").len()!=1 ||
+       home.len()<2 || home.len()>4096 || !std.text.starts_with(home,"/") ||
+       std.text.ends_with(home,"/") || std.text.split(home,"\0").len()!=1 ||
+       std.text.split(home,"//").len()!=1 || std.text.split("$home/","/../").len()!=1 ||
+       std.text.split("$home/","/./").len()!=1 { fail bsqlite.Error.Usage }
+    if runtime!="claude_code" { return .Denied }
+    let scope:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),
+        bsqlite.OwnedVal.text(source),bsqlite.OwnedVal.Int(now)]
+    if db.query_params("SELECT 1 FROM session s JOIN registration_binding b ON b.project_id=s.project_id JOIN project p ON p.id=b.project_id WHERE s.project_id=?1 AND s.runtime=?2 AND s.source_id=?3 AND p.registered_at<=?4",scope.view_of())?.len()!=1 { return .Denied }
+    if !security_allowed(mut db,project,runtime,"collect","local",context,now)? { return .Pending }
+    .Ready
+}
+
+priv fn reflect_not_ready(result: SecurityResult) -> str {
+    if result is .Pending { "pending" } else { "denied" }
+}
+
+// This also runs after BEGIN IMMEDIATE. security_collect performs read-only
+// permission, registered cwd/worktree and inode checks. It opens no session log.
+priv fn reflect_gate(mut db: bsqlite.Database, project: str, runtime: str, source: str,
+        context: str, task: str, incident: str, now: i64, input: str, home: str) -> SecurityResult
+        needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let scope=reflect_preflight(mut db,project,runtime,source,context,task,incident,now,home)?
+    if !(scope is .Ready) { return scope }
+    if !reflect_input_bounds(input) { fail bsqlite.Error.Usage }
+    if !reflect_input_envelope(input,source) { return .Denied }
+    security_collect(mut db,project,runtime,context,now,input,home)?
+}
+
+priv fn reflect_errors(turns: Vec<ReflectTurn>) -> Vec<str> {
+    let errors: Vec<str>=[]
+    for i in 0..turns.len() {
+        if turns[i].kind!="tool_error" { continue }
+        let matches=0u64
+        for j in 0..turns.len() {
+            if turns[i].id==turns[j].id { matches=matches+1 }
+        }
+        if matches==1 { errors.push(turns[i].id.clone()) }
+    }
+    move errors
+}
+
+priv fn reflect_write(mut db: bsqlite.Database, project: str, runtime: str, source: str,
+        context: str, task: str, incident: str, now: i64, input: str, home: str,
+        observed: Vec<str>, errors: Vec<str>, confirmations: Vec<ReflectConfirmation>,
+        candidates: Vec<ReflectCandidate>) -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let check=reflect_gate(mut db,project,runtime,source,context,task,incident,now,input,home)?
+    if !(check is .Ready) { return reflect_not_ready(check) }
+    reflect_store_inside(mut db,project,runtime,source,task,incident,now,observed,errors,confirmations,candidates)?
+}
+
+// Local rehearsal only. Do not discover sessions, advance the M2 offset, run a
+// model, or install a rule. Only the two fixed new-row receipts can commit.
+pub fn memory_reflect(mut db: bsqlite.Database, project: str, runtime: str, source: str,
+        context: str, task: str, incident: str, now: i64, input: str, home: str) -> str
+        needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let check=reflect_gate(mut db,project,runtime,source,context,task,incident,now,input,home)?
+    if !(check is .Ready) { return reflect_not_ready(check) }
+    let .Some(turns)=reflect_input(input,source) else { return "denied" }
+    let .Some(observed)=reflect_input_refs(input,source) else { return "denied" }
+    let .Some(analysis)=reflect_candidates(turns,home) else { return "pending" }
+    let errors=reflect_errors(turns)
+    let _=db.exec("BEGIN IMMEDIATE")?
+    let receipt=match try reflect_write(mut db,project,runtime,source,context,task,incident,now,input,home,observed,errors,analysis.confirmations,analysis.candidates) {
+        .Ok(value) => value,
+        .Err(error) => { let _=db.exec("ROLLBACK")?; fail error },
+    }
+    if receipt=="recorded" || receipt=="candidate" {
+        match try db.exec("COMMIT") {
+            .Ok(_) => { return receipt },
+            .Err(error) => { let _=db.exec("ROLLBACK")?; fail error },
+        }
+    }
+    let _=db.exec("ROLLBACK")?
+    if receipt=="existing" || receipt=="pending" || receipt=="denied" { return receipt }
+    fail bsqlite.Error.Corrupt
+}
