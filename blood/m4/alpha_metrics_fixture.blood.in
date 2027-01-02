@@ -1,0 +1,119 @@
+namespace skillforge_alpha
+
+priv fn fixture_pair(n: u64, d: u64) -> AlphaPair {
+    AlphaPair{numerator:.Some(n),denominator:.Some(d)}
+}
+priv fn fixture_observation(candidate: bool) -> AlphaObservation {
+    let c=AlphaConditions{fixture:"alpha-authored-1",input_set:"paired-input-1",policy:"policy-1",
+        model:"synthetic-model-label",prompt:"prompt-1",implementation:if candidate { "candidate" } else { "baseline" }}
+    if candidate {
+        AlphaObservation{conditions:c,recurrence:fixture_pair(1,8),recorrection:fixture_pair(1,4),
+            top5:fixture_pair(4,5),duplicates:fixture_pair(0,6),skill_success:fixture_pair(3,3),rollback:fixture_pair(0,1),
+            usage:[AlphaUsage{task:"task-a",tokens:.Some(22),calls:.Some(1)},AlphaUsage{task:"task-b",tokens:.Some(30),calls:.None}]}
+    } else {
+        AlphaObservation{conditions:c,recurrence:fixture_pair(2,8),recorrection:fixture_pair(0,4),
+            top5:fixture_pair(3,5),duplicates:fixture_pair(1,6),skill_success:fixture_pair(2,3),rollback:fixture_pair(0,0),
+            usage:[AlphaUsage{task:"task-a",tokens:.Some(0),calls:.Some(0)},AlphaUsage{task:"task-b",tokens:.None,calls:.Some(2)}]}
+    }
+}
+priv fn fixture_count(value: Option<u64>) -> str {
+    let .Some(n)=value else { return "-" }
+    "$n"
+}
+priv fn fixture_lines(obs: AlphaObservation) -> str {
+    let c=obs.conditions
+    let r=alpha_measure(obs)
+    let out="\nrun\t${c.implementation}\t${r.status}\t${c.fixture}\t${c.input_set}\t${c.policy}\t${c.model}\t${c.prompt}"
+    for rate in r.rates {
+        let n=fixture_count(rate.numerator)
+        let d=fixture_count(rate.denominator)
+        out.push("\nrate\t${c.implementation}\t${rate.name}\t${rate.status}\t$n\t$d")
+    }
+    for u in r.usage {
+        let tokens=fixture_count(u.tokens)
+        let calls=fixture_count(u.calls)
+        out.push("\nusage\t${c.implementation}\t${u.task}\t$tokens\t$calls")
+    }
+    out
+}
+pub fn alpha_fixture_wire() -> str {
+    let left=fixture_observation(false)
+    let right=fixture_observation(true)
+    let comparison=alpha_compare(left,right)
+    let window=alpha_window(.Some(7),.Some(30))
+    let out="alpha-measurement/1\nscope\tsynthetic_only\ncomparison\t$comparison\nwindow\t$window\nshadow\tpending_approval\noperational_apply\tdisabled"
+    out.push(fixture_lines(left))
+    out.push(fixture_lines(right))
+    out
+}
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.write_err_bytes("alpha metrics fixture takes no arguments\n")?
+            return 2
+        }
+        std.sys.Stdio.write_out(alpha_fixture_wire())?
+        0
+    }
+}
+
+test "정확한 분모와 미측정 구분" {
+    let zero=alpha_rate("test",fixture_pair(0,8))
+    assert zero.status=="measured" && zero.numerator==.Some(0) && zero.denominator==.Some(8)
+    assert alpha_rate("test",fixture_pair(0,0)).status=="unmeasured"
+    assert alpha_rate("test",AlphaPair{numerator:.None,denominator:.Some(8)}).status=="unmeasured"
+    assert alpha_rate("test",AlphaPair{numerator:.Some(0),denominator:.None}).status=="unmeasured"
+    assert alpha_rate("test",fixture_pair(1,0)).status=="invalid"
+    assert alpha_rate("test",fixture_pair(9,8)).status=="invalid"
+    let maximum=18446744073709551615u64
+    assert alpha_rate("test",fixture_pair(maximum,maximum)).status=="measured"
+}
+
+test "작업별 측정과 합성 쌍 비교" {
+    let left=fixture_observation(false)
+    let right=fixture_observation(true)
+    let r=alpha_measure(left)
+    assert r.status=="pending" && r.rates.len()==6 && r.usage.len()==2
+    assert r.rates[1].status=="measured" && r.rates[1].numerator==.Some(0)
+    assert r.rates[5].status=="unmeasured"
+    assert r.usage[0].calls==.Some(0) && r.usage[1].tokens==.None
+    assert alpha_compare(left,right)=="comparable_pending"
+    right.conditions.policy="policy-2"
+    assert alpha_compare(left,right)=="incomparable"
+    right.conditions.policy="policy-1"; right.conditions.model="synthetic-model-2"
+    assert alpha_compare(left,right)=="incomparable"
+    right.conditions.model="synthetic-model-label"; right.conditions.prompt="prompt-2"
+    assert alpha_compare(left,right)=="incomparable"
+    right.conditions.prompt="prompt-1"; right.conditions.fixture="other-fixture"
+    assert alpha_compare(left,right)=="incomparable"
+    right.conditions.fixture="alpha-authored-1"; right.conditions.input_set=""
+    assert alpha_compare(left,right)=="pending"
+    right.conditions.input_set="paired-input-1"
+    right.usage[1].task="task-c"
+    assert alpha_compare(left,right)=="incomparable"
+    right.usage[1].task="task-a"
+    assert alpha_measure(right).status=="invalid"
+    assert alpha_compare(left,right)=="pending"
+}
+
+test "모두 측정되어도 품질 판정은 아님" {
+    let a=fixture_observation(true)
+    let b=fixture_observation(true)
+    a.conditions.implementation="baseline"
+    a.usage[1].calls=.Some(0)
+    b.usage[1].calls=.Some(0)
+    assert alpha_measure(a).status=="measured"
+    assert alpha_compare(a,b)=="comparable"
+    b.recurrence=fixture_pair(9,8)
+    assert alpha_measure(b).status=="invalid" && alpha_compare(a,b)=="pending"
+}
+
+test "7일과 30개를 함께 만족해야 관찰 하한 충족" {
+    assert alpha_window(.Some(6),.Some(30))=="pending"
+    assert alpha_window(.Some(7),.Some(29))=="pending"
+    assert alpha_window(.Some(7),.Some(30))=="threshold_met_not_pass"
+    assert alpha_window(.Some(8),.Some(31))=="threshold_met_not_pass"
+    assert alpha_window(.None,.Some(30))=="unmeasured"
+    assert alpha_window(.Some(7),.None)=="unmeasured"
+    assert alpha_window(.Some(0),.Some(0))=="pending"
+}
