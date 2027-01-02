@@ -1,0 +1,155 @@
+namespace skillforge_report
+
+// Already aggregated authored observations. Numeric labels are opaque
+// synthetic IDs, not calendar dates, stored paths, or access authority.
+pub struct ReportPeriod {
+    pub kind: u64,
+    pub id: u64,
+    pub source: u64,
+    pub start: u64,
+    pub end: u64,
+}
+pub struct ReportFraction {
+    pub numerator: Option<u64>,
+    pub denominator: Option<u64>,
+}
+pub struct ReportQuality {
+    pub recurrence: ReportFraction,
+    pub recorrection: ReportFraction,
+    pub top5: ReportFraction,
+    pub skill_success: ReportFraction,
+    pub rollback: ReportFraction,
+    pub duplicates: ReportFraction,
+}
+pub struct ReportTaskUsage {
+    pub task: u64,
+    pub injected_tokens: Option<u64>,
+    pub calls: Option<u64>,
+}
+pub struct ReportRecord {
+    pub period: ReportPeriod,
+    pub processed: Option<u64>,
+    pub failed: Option<u64>,
+    pub conflicts: Option<u64>,
+    pub actual_uses: Option<u64>,
+    pub views: Option<u64>,
+    pub quality: ReportQuality,
+    pub tasks: Option<Vec<ReportTaskUsage>>,
+}
+
+priv fn report_hold(reason: str) -> str {
+    "# 합성 보고 보류\n- 이유: $reason"
+}
+priv fn report_period_ok(p: ReportPeriod) -> bool {
+    p.kind<3 && p.id>0 && p.source>0 && p.start<p.end
+}
+priv fn report_same_period(a: ReportPeriod,b: ReportPeriod) -> bool {
+    a.kind==b.kind && a.id==b.id && a.source==b.source
+}
+priv fn report_count(value: Option<u64>) -> str {
+    if value is .Some(n) { "$n" } else { "미측정" }
+}
+priv fn report_fraction_ok(f: ReportFraction) -> bool {
+    if f.numerator is .Some(n) {
+        if f.denominator is .Some(d) { return n<=d }
+    }
+    true
+}
+priv fn report_fraction_text(f: ReportFraction) -> str {
+    let n=report_count(f.numerator)
+    let d=report_count(f.denominator)
+    let status="미측정"
+    if f.numerator is .Some {
+        if f.denominator is .Some(den) {
+            if den>0 { status="측정" }
+        }
+    }
+    "$n / $d ($status)"
+}
+
+@derive(Eq, Ord)
+priv struct ReportUsageOrder {
+    task: u64,
+    index: u64,
+}
+
+priv fn report_usage_order(tasks: Vec<ReportTaskUsage>) -> Option<Vec<ReportUsageOrder>> {
+    if tasks.len()>256 { return .None }
+    let order: Vec<ReportUsageOrder>=[]
+    for i in 0..tasks.len() {
+        let id=tasks[i].task
+        if id==0 { return .None }
+        for prior in order { if prior.task==id { return .None } }
+        order.push(ReportUsageOrder{task:id,index:i})
+    }
+    order.sort()
+    .Some(move order)
+}
+
+// Only the requested, already aggregated period. No merge of duplicates,
+// recomputation of rates, calendar calculations, usage increments or writes.
+pub fn render_report(records: Vec<ReportRecord>, requested: ReportPeriod) -> str {
+    if !report_period_ok(requested) { return report_hold("기간 식별 불일치") }
+    let picked: Option<ReportRecord>=.None
+    let mismatched=false
+    let duplicated=false
+    for row in records {
+        if !report_same_period(row.period,requested) { continue }
+        if row.period.start!=requested.start || row.period.end!=requested.end {
+            mismatched=true
+        }
+        if picked is .Some { duplicated=true }
+        picked=.Some(row.clone())
+    }
+    if mismatched { return report_hold("기간 구간 불일치") }
+    if duplicated { return report_hold("동일 기간 자료 중복") }
+    let .Some(r)=picked else { return report_hold("요청 기간 자료 없음") }
+    let q=r.quality.clone()
+    for f in [q.recurrence.clone(),q.recorrection.clone(),q.top5.clone(),q.skill_success.clone(),q.rollback.clone(),q.duplicates.clone()] {
+        if !report_fraction_ok(f) { return report_hold("잘못된 분자 또는 분모") }
+    }
+    let ordered: Vec<ReportUsageOrder>=[]
+    if r.tasks.clone() is .Some(tasks) {
+        let .Some(order)=report_usage_order(tasks) else { return report_hold("작업별 관측 식별 불일치") }
+        ordered=order
+    }
+
+    let label=if requested.kind==0 { "일별" } else if requested.kind==1 { "주별" } else { "월별" }
+    let pid=requested.id
+    let source=requested.source
+    let begin=requested.start
+    let end=requested.end
+    let out="# $label 합성 리포트\n- 기간: P$pid\n- 출처: S$source\n- 구간: [$begin, $end)"
+    if requested.kind==0 {
+        let processed=report_count(r.processed)
+        let failed=report_count(r.failed)
+        out.push("\n## 일별 처리\n- 처리 건수: $processed\n- 실패 건수: $failed")
+    } else if requested.kind==1 {
+        let conflicts=report_count(r.conflicts)
+        out.push("\n## 주별 재발과 충돌\n- 충돌 건수: $conflicts")
+    } else {
+        let uses=report_count(r.actual_uses)
+        let views=report_count(r.views)
+        out.push("\n## 월별 활용도\n- 실제 사용 횟수: $uses\n- 조회 노출 횟수 (사용과 별도): $views")
+    }
+    out.push("\n## 품질 지표 (제공값)")
+    for (name,f) in [("재발률",q.recurrence),("재교정률",q.recorrection),("검색 상위 5개 적중률",q.top5),
+                     ("스킬 성공률",q.skill_success),("복구율",q.rollback),("중복 비율",q.duplicates)] {
+        let value=report_fraction_text(f)
+        out.push("\n- $name: $value")
+    }
+    out.push("\n## 작업별 토큰 및 호출")
+    if r.tasks is .Some(tasks) {
+        if ordered.is_empty() { out.push("\n- 관측된 작업 없음") }
+        for row in ordered {
+            let u=tasks[row.index].clone()
+            let id=u.task
+            let tokens=report_count(u.injected_tokens)
+            let calls=report_count(u.calls)
+            out.push("\n- 작업 T$id: 주입 토큰 $tokens, 호출 $calls")
+        }
+    } else {
+        out.push("\n- 미측정")
+    }
+    out
+}
