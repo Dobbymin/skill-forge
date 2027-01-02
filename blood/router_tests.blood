@@ -1,0 +1,62 @@
+namespace skillforge
+
+priv fn route_test_wire(status: str, purpose: str, boundary: str) -> str {
+    "route/1\nstatus\t$status\npurpose\t$purpose\nboundary\t$boundary\ndispatch\tdisabled"
+}
+
+test "여섯 라우팅 목적의 고정 출력" {
+    for (role,boundary) in [("reflect","proposal_only"),("ruminate","proposal_only"),("meditate","proposal_only"),
+                            ("recall","read_only"),("manage","read_only"),("status","read_only")] {
+        let expected=route_test_wire("planned",role,boundary)
+        assert route_plan("skill-forge",role)==expected
+        assert route_plan("skill-forge-$role",role)==expected
+        assert route_plan("skill-forge",role)==expected
+    }
+}
+
+test "정해진 한국어 예시만 목적을 선택한다" {
+    for (intent,role,boundary) in [
+        ("이번 실수를 기억해 달라","reflect","proposal_only"),
+        ("지난달 반복 실수를 찾고 싶다","ruminate","proposal_only"),
+        ("지난주 실수를 찾아줘","ruminate","proposal_only"),
+        ("낡은 절차를 찾아 달라","meditate","proposal_only"),
+        ("인증 문제를 전에는 어떻게 해결했는가","recall","read_only"),
+        ("지난주에 기록한 배포 실수 보여줘","recall","read_only"),
+        ("무엇을 기억하고 있는지 궁금하다","recall","read_only"),
+        ("변경 사항을 승인하거나 되돌리고 싶다","manage","read_only"),
+        ("학습이 멈춘 이유를 알고 싶다","status","read_only")
+    ] {
+        let expected=route_test_wire("planned",role,boundary)
+        assert route_plan("skill-forge",intent)==expected
+        assert route_plan("skill-forge-$role",intent)==expected
+    }
+}
+
+test "모호한 요청은 단일 목적을 추측하지 않는다" {
+    let expected=route_test_wire("ambiguous","none","read_only")
+    for (source,intent) in [
+        ("skill-forge", ""), ("", "reflect"), ("other-skill", "reflect"),
+        ("skill-forge-other", "status"), ("skill-forge-reflect", "recall"),
+        ("skill-forge-recall", "이번 실수를 기억해 달라"),
+        ("skill-forge", "reflect recall"), ("skill-forge", "reflect,recall"),
+        ("skill-forge", "reflect\nrecall"), ("skill-forge", "not reflect"),
+        ("skill-forge", " reflect"), ("skill-forge", "reflect "),
+        ("skill-forge", "Reflect"), ("skill-forge ", "reflect"),
+        ("skill-forge", "이번 실수를 기억해 달라 "),
+        ("skill-forge", "이번 실수를 기억해 달라 그리고 지난주 실수를 찾아줘")
+    ] {
+        assert route_plan(source,intent)==expected
+    }
+}
+
+test "Railcat의 여섯 단계는 유효한 스킬에서 제외한다" {
+    let excluded=route_test_wire("excluded","none","read_only")
+    let ambiguous=route_test_wire("ambiguous","none","read_only")
+    for intent in ["prd","issues","scaffold","implement","review","deploy"] {
+        for source in ["skill-forge","skill-forge-reflect","skill-forge-ruminate","skill-forge-meditate",
+                        "skill-forge-recall","skill-forge-manage","skill-forge-status"] {
+            assert route_plan(source,intent)==excluded
+        }
+        assert route_plan("other-skill",intent)==ambiguous
+    }
+}
