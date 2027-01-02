@@ -90,37 +90,61 @@ EXPECTED = ('report-preview/1' + ''.join('\n=== ' + name + ' ===\n' + value
                                          for name, value in CASES)).encode('utf-8')
 
 
+def private_env(root, path):
+    directories = {
+        'HOME': root / 'home',
+        'TMPDIR': root / 'tmp',
+        'XDG_CACHE_HOME': root / 'xdg-cache',
+        'XDG_CONFIG_HOME': root / 'xdg-config',
+        'XDG_DATA_HOME': root / 'xdg-data',
+        'XDG_STATE_HOME': root / 'xdg-state',
+        'XDG_RUNTIME_DIR': root / 'xdg-runtime',
+    }
+    for directory in directories.values():
+        directory.mkdir(mode=0o700)
+    return {**{key: str(value) for key, value in directories.items()}, 'PATH': path}, directories
+
+
 def main():
     if len(sys.argv) != 1:
         raise SystemExit('report preview takes no arguments')
     blood = shutil.which('blood')
     assert blood, 'installed Blood 0.0.30 required'
+    blood = str(Path(blood).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix='forge-report-preview-', dir='/tmp') as name:
         root = Path(name).resolve(strict=True)
         meta = root.lstat()
         assert root.parent == Path('/tmp').resolve(strict=True) and stat.S_ISDIR(meta.st_mode)
         assert stat.S_IMODE(meta.st_mode) == 0o700 and meta.st_uid == os.getuid()
+        package = root / 'package'
+        store = root / 'blood-store'
+        compiler_root = root / 'compiler'
+        fixture_root = root / 'fixture'
+        for directory in (package, store, compiler_root, fixture_root):
+            directory.mkdir(mode=0o700)
+        compiler_env, _ = private_env(compiler_root, os.defpath)
+        compiler_env['BLOOD_NO_VERDICT_CACHE'] = '1'
+        compiler = [blood, '--db', str(store)]
         source = REPO / 'blood' / 'm7'
         for template, dest in (('report_preview.blood.in', 'report.blood'),
                                ('report_preview_main.blood.in', 'main.blood')):
-            shutil.copyfile(source / template, root / dest)
-        (root / 'package.blood').write_text(
+            shutil.copyfile(source / template, package / dest)
+        (package / 'package.blood').write_text(
             'Package { name: "skillforge_report", version: "0.1.0", entry: "skillforge_report.main", deps: [] }\n',
             encoding='utf-8')
-        (root / 'package.lock').write_text('Lock { deps: [] }\n', encoding='utf-8')
-        version = subprocess.run([blood, '--version'], cwd=root, stdin=subprocess.DEVNULL,
+        (package / 'package.lock').write_text('Lock { deps: [] }\n', encoding='utf-8')
+        version = subprocess.run(compiler + ['--version'], cwd=package, env=compiler_env, stdin=subprocess.DEVNULL,
                                  capture_output=True, timeout=10)
         assert version.returncode == 0 and version.stdout.split()[:2] == [b'blood', b'0.0.30']
         assert version.stderr == b'', 'unexpected Blood version diagnostic'
         binary = root / 'report-fixture'
-        subprocess.run([blood, 'build', '--frozen', '--offline', '-o', str(binary)],
-                       cwd=root, stdin=subprocess.DEVNULL, timeout=180, check=True)
+        subprocess.run(compiler + ['build', '--frozen', '--offline', '-o', str(binary)],
+                       cwd=package, env=compiler_env, stdin=subprocess.DEVNULL, timeout=180, check=True)
         info = binary.lstat()
         assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
         assert os.access(binary, os.X_OK)
-        home = root / 'fixture-home'
-        home.mkdir(mode=0o700)
-        env = {'HOME': str(home), 'TMPDIR': str(home), 'PATH': str(home)}
+        env, fixture_dirs = private_env(fixture_root, str(fixture_root / 'home'))
+        home = fixture_dirs['HOME']
         for args, code, expected_out, expected_err in (
             ((), 0, EXPECTED, b''), ((), 0, EXPECTED, b''),
             (('extra',), 2, b'', b'report preview takes no arguments\n'),
@@ -131,7 +155,8 @@ def main():
             if result.stdout != expected_out:
                 print(result.stdout.decode('utf-8', errors='replace'))
                 raise AssertionError('authored report output differs from exact Markdown')
-            assert not any(home.iterdir()), 'report preview left fixture files'
+            assert all(not any(directory.iterdir()) for directory in fixture_dirs.values()), 'report preview left fixture files'
+            assert set(fixture_root.iterdir()) == set(fixture_dirs.values()), 'report preview left other fixture files'
     assert not Path(name).exists(), 'private fixture cleanup failed'
     print(f'report preview: {len(CASES)} exact Korean reports twice; arity and cleanup PASS')
 
