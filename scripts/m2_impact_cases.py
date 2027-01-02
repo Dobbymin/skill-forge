@@ -411,6 +411,50 @@ def impacts(root, path, files, run):
         recheck(other,first,"stale")
 
 
+def shared_impact(path, files, run):
+    before = unchanged(path, files, lambda: plan(run))
+    with connect(path) as db:
+        for name in ("shared-loss38", "shared-keep38"):
+            new_item(db, name, runtime="shared")
+            version(db, name, 1)
+            fact(db, name, 1, LOST, "direct_correction")
+        fact(db,"shared-keep38",1,"u6","direct_correction")
+        new_item(db,"shared-skill38","skill",runtime="shared")
+        for n in (1,2):
+            version(db,"shared-skill38",n)
+        for eid in ("u6","u7"):
+            fact(db,"shared-skill38",1,eid)
+        for eid in (LOST,"f8","f9"):
+            fact(db,"shared-skill38",2,eid)
+    for name in ("shared-loss38", "shared-keep38", "shared-skill38"):
+        assert run("activate",P,R,name,"1","50") == "changed"
+    assert run("supersede",P,R,"shared-skill38","51","yes") == "changed"
+    assert run("restore",P,R,"shared-skill38","2","52","yes") == "changed"
+    assert run("activate",P,R,"shared-skill38","2","53") == "changed"
+    projected = unchanged(path, files, lambda: plan(run))
+    shared = {("shared-loss38","1","reanalyze","0","0"),
+              ("shared-keep38","1","reanalyze","1","0"),
+              ("shared-skill38","2","reanalyze","2","0")}
+    rows = set(records(projected,"version"))
+    assert shared <= rows
+    assert all(row[2] == "reanalyze" and row[4] == "0"
+               for row in rows if row[0].startswith("shared-"))
+    assert {row for row in rows if not row[0].startswith("shared-")} == set(records(before,"version"))
+    assert not any(row[0].startswith("shared-") for row in records(projected,"rollback-reference"))
+    with connect(path) as db:
+        add_evidence(db,"other-runtime-proof38",90,90,runtime="claude_code",observed=60)
+        fact(db,"shared-loss38",1,"other-runtime-proof38","direct_correction")
+        fact(db,"shared-skill38",2,"other-runtime-proof38")
+    def projected_only():
+        assert plan(run) == projected
+        assert "other-runtime-proof38" not in projected
+        recheck(run,projected,"same")
+        with connect(path) as db:
+            assert db.execute("SELECT id,state,current_version FROM item WHERE id LIKE 'shared-%38' ORDER BY id").fetchall() == [
+                ("shared-keep38","active",1),("shared-loss38","active",1),("shared-skill38","active",2)]
+    unchanged(path,files,projected_only)
+
+
 def suppression_seed(path):
     with connect(path) as db:
         new_item(db, "stale38")
@@ -576,6 +620,7 @@ def check(root, path, run):
     prepare(path,run)
     graph(path,run)
     impacts(root,path,files,run)
+    shared_impact(path,files,run)
     suppression(path,files,run)
     assert all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1
                and p.read_bytes() == saved for p,saved in contents)

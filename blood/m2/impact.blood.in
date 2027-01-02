@@ -126,10 +126,13 @@ priv fn imp_item(mut db: bsqlite.Database, mut out: str, mask: Redactor, project
         imp_line(mut out,"votes\t$id\t$n\t$decision\t$independent")?
         let old_active=false
         for old in activated { if old==n { old_active=true; break } }
-        if state=="active" && kind=="skill" && n<current && old_active && decision=="eligible" && !indirect { fallback=n }
+        if lane!="shared" && state=="active" && kind=="skill" && n<current && old_active && decision=="eligible" && !indirect { fallback=n }
         if !direct && !indirect { continue }
         let action="reanalyze"; let to=0i64
-        if direct {
+        // Shared items can have relevant evidence in another runtime. This
+        // local projection cannot justify a shared item-wide action, even
+        // with sufficient visible votes or an already invalid source.
+        if direct && lane!="shared" {
             if invalid || decision=="eligible" { if !indirect { action="unlink-only" } }
             else if n==current && state=="active" {
                 if kind=="skill" && fallback>0 { action="rollback"; to=fallback } else { action="disable" }
