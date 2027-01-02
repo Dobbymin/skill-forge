@@ -25,28 +25,45 @@ def main():
     assert not passed_summary(EXPECTED_SUMMARY.replace(b'executed=8', b'executed=0'))
     blood = shutil.which('blood')
     assert blood, 'installed Blood 0.0.30 required'
-    version = subprocess.run([blood, '--version'], cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-    assert version.returncode == 0 and version.stdout.split()[:2] == [b'blood', b'0.0.30'] and not version.stderr
+    blood = str(Path(blood).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix='forge-context-contract-', dir='/tmp') as name:
         root = Path(name).resolve(strict=True)
         info = root.lstat()
         assert root.parent == Path('/tmp').resolve(strict=True) and stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.getuid()
+        # Keep the package and compiler state separate under one private root.
+        package = root / 'package'
+        home = root / 'home'
+        temp = root / 'tmp'
+        store = root / 'compiler-store'
+        for path in (package, home, temp, store):
+            path.mkdir(mode=0o700)
+        env = {
+            'HOME': str(home), 'TMPDIR': str(temp),
+            'XDG_CACHE_HOME': str(home / 'cache'), 'XDG_CONFIG_HOME': str(home / 'config'),
+            'XDG_DATA_HOME': str(home / 'data'), 'XDG_STATE_HOME': str(home / 'state'),
+            'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C', 'LC_ALL': 'C',
+            'BLOOD_NO_VERDICT_CACHE': '1',
+        }
+        command = [blood, '--db', str(store)]
+        version = subprocess.run([*command, '--version'], cwd=package, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        assert version.returncode == 0 and version.stdout.split()[:2] == [b'blood', b'0.0.30'] and not version.stderr
         for src, dest in [('context_contract', 'context_contract.blood'), ('context_contract_tests', 'context_contract_tests.blood')]:
-            shutil.copyfile(ROOT / 'blood' / 'm8' / (src + '.blood.in'), root / dest)
-        (root / 'package.blood').write_text('Package { name: "context_contract_preview", version: "0.1.0", entry: "skillforge_context_preview.main", deps: [] }\n', encoding='utf-8')
-        (root / 'package.lock').write_text('Lock { deps: [] }\n', encoding='utf-8')
-        binary = root / 'context-preview'
-        build = subprocess.run([blood, 'build', '--frozen', '--offline', '-o', str(binary)], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
+            shutil.copyfile(ROOT / 'blood' / 'm8' / (src + '.blood.in'), package / dest)
+        (package / 'package.blood').write_text('Package { name: "context_contract_preview", version: "0.1.0", entry: "skillforge_context_preview.main", deps: [] }\n', encoding='utf-8')
+        (package / 'package.lock').write_text('Lock { deps: [] }\n', encoding='utf-8')
+        binary = package / 'context-preview'
+        build = subprocess.run([*command, 'build', '--frozen', '--offline', '-o', str(binary)], cwd=package, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
         sys.stdout.buffer.write(build.stdout)
         sys.stderr.buffer.write(build.stderr)
-        assert build.returncode == 0 and binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK), 'fixture build failed'
-        test_env = dict(os.environ, BLOOD_NO_VERDICT_CACHE='1')
+        assert build.returncode == 0, 'fixture build failed'
+        built = binary.lstat()
+        assert stat.S_ISREG(built.st_mode) and built.st_uid == os.getuid() and built.st_nlink == 1 and os.access(binary, os.X_OK), 'fixture binary missing'
         for _ in range(2):
-            tests = subprocess.run([blood, 'test', '--frozen', '--offline', '--no-color'], cwd=root, env=test_env, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
+            tests = subprocess.run([*command, 'test', '--frozen', '--offline', '--no-color'], cwd=package, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
             sys.stdout.buffer.write(tests.stdout)
             sys.stderr.buffer.write(tests.stderr)
             assert tests.returncode == 0 and passed_summary(tests.stdout + tests.stderr), 'exact fixture execution count mismatch'
-    assert not Path(name).exists(), 'fixture cleanup failed'
+    assert not Path(name).exists() and all(not p.exists() for p in (package, home, temp, store)), 'fixture cleanup failed'
     print(f'context contract preview: {COUNT}/{COUNT} twice, private package removed')
 
 
