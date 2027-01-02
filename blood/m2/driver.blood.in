@@ -1,0 +1,74 @@
+namespace skillforge
+
+priv fn fixture_ids(rows: bsqlite.RowSet) -> str fails { bsqlite.Error } {
+    let output = ""
+    for i in 0..rows.len() {
+        let .Some(value) = rows.cell(i,0) else { fail bsqlite.Error.Corrupt }
+        let .Some(id) = value.as_str() else { fail bsqlite.Error.Corrupt }
+        output.push("$id\n")
+    }
+    output
+}
+
+// Synthetic driver. No arguments select a database path or arbitrary SQL.
+priv fn memory_fixture_run(args: Vec<str>, schema: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if args.len() < 1 { fail bsqlite.Error.Usage }
+    let db = bsqlite.Database.open_rw("m2.sqlite")?
+    defer bsqlite.Database.close(move db)
+    if args[0] == "init" && args.len() == 1 {
+        memory_schema(mut db, schema)?
+        return ""
+    }
+    memory_configure(mut db)?
+    memory_validate(mut db, schema)?
+    if args[0] == "register" && args.len() == 3 {
+        memory_register_project(mut db, args[1], args[2], 1)?
+        return ""
+    }
+    if args[0] == "session" && args.len() == 6 {
+        let parsed: Option<u64> = try std.num.parse_u64(args[5])
+        let .Some(value) = parsed else { fail bsqlite.Error.Usage }
+        memory_register_session(mut db, args[1], args[2], args[3], args[4], value, "done")?
+        return ""
+    }
+    if args[0] == "advance" && args.len() == 5 {
+        let parsed: Option<u64> = try std.num.parse_u64(args[4])
+        let .Some(value) = parsed else { fail bsqlite.Error.Usage }
+        memory_advance_offset(mut db, args[1], args[2], args[3], value)?
+        return ""
+    }
+    if args[0] == "offset" && args.len() == 2 {
+        let parsed: Option<u64> = try std.num.parse_u64(args[1])
+        let .Some(value) = parsed else { fail bsqlite.Error.Usage }
+        return memory_offset(value)
+    }
+    if args[0] == "evidence" && args.len() == 3 {
+        return fixture_ids(memory_evidence(mut db, args[1], args[2])?)?
+    }
+    if args[0] == "visible" && args.len() == 4 {
+        if args[3] != "yes" && args[3] != "no" { fail bsqlite.Error.Usage }
+        return fixture_ids(memory_visible(mut db, args[1], args[2], args[3]=="yes")?)?
+    }
+    fail bsqlite.Error.Usage
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        if std.sys.Fs.read_text("m2.fixture")? != "synthetic M2\n" { return 2 }
+        let schema = std.sys.Fs.read_text("schema.sql")?
+        match try memory_fixture_run(std.os.args(), schema) {
+            .Ok(output) => {
+                std.sys.Stdio.write_out(output)?
+                0
+            }
+            .Err(.Busy) => {
+                std.sys.Stdio.write_err_bytes("M2 storage busy; defer request\n")?
+                4
+            }
+            .Err(_) => {
+                std.sys.Stdio.write_err_bytes("M2 storage rejected operation\n")?
+                1
+            }
+        }
+    }
+}
