@@ -1,0 +1,93 @@
+namespace skillforge_context_preview
+
+@derive(std.Json)
+priv struct ContextItem {
+    id: str,
+    version: i64,
+    kind: str,
+    text: str,
+    source: str,
+}
+
+@derive(std.Json)
+priv struct ContextObject {
+    schema: i64,
+    status: str,
+    project: str,
+    phase: str,
+    items: Vec<ContextItem>,
+    tokens: i64,
+}
+
+pub struct ContextPreview {
+    pub output: str,
+    pub diagnostic: str,
+}
+
+priv fn context_phase(phase: str) -> bool {
+    phase=="prd" || phase=="issues" || phase=="scaffold" ||
+    phase=="implement" || phase=="review" || phase=="deploy"
+}
+
+priv fn context_kind(kind: str) -> bool {
+    kind=="principle" || kind=="preference" || kind=="correction" ||
+    kind=="failure" || kind=="decision" || kind=="procedure" || kind=="skill"
+}
+
+priv fn context_fields(v: std.json.Value, expected: Vec<str>) -> bool {
+    let .Object { keys, values } = v else { return false }
+    if keys.len()!=expected.len() || values.len()!=expected.len() { return false }
+    for name in expected {
+        let n=0u64
+        for i in 0..keys.len() { if keys.get(i)==name { n=n+1 } }
+        if n!=1 { return false }
+    }
+    true
+}
+
+priv fn context_shape(v: std.json.Value) -> bool {
+    if !context_fields(v,["schema","status","project","phase","items","tokens"]) { return false }
+    for name in ["status","project","phase"] {
+        let field=v.get(name) ?? .Null
+        if !field.is_str() { return false }
+    }
+    let items=v.get("items") ?? .Null
+    if !items.is_array() { return false }
+    for i in 0..items.len() {
+        let item=items.at(i) ?? .Null
+        if !context_fields(item,["id","version","kind","text","source"]) { return false }
+        for name in ["id","kind","text","source"] {
+            let field=item.get(name) ?? .Null
+            if !field.is_str() { return false }
+        }
+    }
+    true
+}
+
+priv fn context_inactive() -> ContextPreview {
+    ContextPreview{output:"", diagnostic:"inactive"}
+}
+
+// Only authored fixture labels; this does not establish registration, scope,
+// permission, tokenization, or access to any source. No effects or CLI binding.
+pub fn context_preview(input: str, expected_project: str, expected_phase: str) -> ContextPreview {
+    if expected_project=="" || !context_phase(expected_phase) { return context_inactive() }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(input)
+    let .Some(value)=parsed else { return context_inactive() }
+    if !context_shape(value) { return context_inactive() }
+    let decoded: Option<ContextObject> = try std.json.decode<ContextObject>(input)
+    let .Some(record)=decoded else { return context_inactive() }
+    if record.schema!=1 || record.status!="ok" || record.project!=expected_project ||
+       record.phase!=expected_phase || record.tokens<0 || record.tokens>5000 {
+        return context_inactive()
+    }
+    for item in record.items {
+        if item.version<=0 || !context_kind(item.kind) || item.id=="" || item.text=="" || item.source=="" {
+            return context_inactive()
+        }
+    }
+    ContextPreview{output:std.json.encode(record),diagnostic:""}
+}
+
+// Standalone package has no runtime entry behavior.
+pub fn main() -> u8 { 0 }
