@@ -1,0 +1,91 @@
+namespace skillforge
+
+// The v2 model is built only in the isolated rehearsal package until transition approval.
+pub fn memory_configure(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA foreign_keys=ON")?
+    let _ = db.exec("PRAGMA busy_timeout=250")?
+    let _ = db.exec("PRAGMA synchronous=FULL")?
+    let fk = db.query("PRAGMA foreign_keys")?
+    let .Some(value) = fk.cell(0,0) else { fail bsqlite.Error.Corrupt }
+    if value.as_i64() != .Some(1) { fail bsqlite.Error.Corrupt }
+}
+
+pub fn memory_schema(mut db: bsqlite.Database, schema: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    memory_configure(mut db)?
+    if !db.query("SELECT name FROM sqlite_schema")?.is_empty() { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let _ = connection.exec(schema)?
+        memory_validate(mut connection, schema)?
+    }?
+}
+
+// The schema is distributed with the engine, not obtained from persisted data.
+pub fn memory_validate(mut db: bsqlite.Database, schema: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let version = db.query("PRAGMA user_version")?
+    let .Some(v) = version.cell(0,0) else { fail bsqlite.Error.Corrupt }
+    if v.as_i64() != .Some(2) { fail bsqlite.Error.Corrupt }
+    let count = 0u64
+    for line in std.text.split(schema, "\n") {
+        if !std.text.starts_with(line, "CREATE ") { continue }
+        if !std.text.ends_with(line, ";") { fail bsqlite.Error.Corrupt }
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(line[0..line.len-1])]
+        if db.query_params("SELECT name FROM sqlite_schema WHERE sql=?", params.view_of())?.len() != 1 {
+            fail bsqlite.Error.Corrupt
+        }
+        count = count + 1
+    }
+    if count == 0 || db.query("SELECT name FROM sqlite_schema WHERE sql IS NOT NULL")?.len() != count {
+        fail bsqlite.Error.Corrupt
+    }
+    if !db.query("PRAGMA foreign_key_check")?.is_empty() { fail bsqlite.Error.Corrupt }
+}
+
+priv fn memory_runtime(runtime: str) -> bool {
+    runtime == "claude_code" || runtime == "codex" || runtime == "antigravity"
+}
+
+pub fn memory_project_exists(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+    db.query_params("SELECT id FROM project WHERE id=?", args.view_of())?.len() == 1
+}
+
+// Registration requires a previously verified canonical Git common-dir. Runtime
+// discovery and permission acquisition are separate stages; never infer them here.
+pub fn memory_register_project(mut db: bsqlite.Database, id: str, common_dir: str, registered_at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(common_dir), bsqlite.OwnedVal.Int(registered_at)]
+    let _ = db.exec_params("INSERT INTO project(id,common_dir,registered_at) VALUES(?,?,?)", args.view_of())?
+}
+
+pub fn memory_register_session(mut db: bsqlite.Database, id: str, project: str, runtime: str, source: str, offset: u64, result: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(runtime), bsqlite.OwnedVal.text(source), bsqlite.OwnedVal.text(memory_offset(offset)), bsqlite.OwnedVal.text(result)]
+    let _ = db.exec_params("INSERT INTO session VALUES(?,?,?,?,?,?)", args.view_of())?
+}
+
+// Fixed-width decimal TEXT preserves the entire u64 range in SQLite.
+pub fn memory_offset(offset: u64) -> str {
+    let result = "$offset"
+    while result.len < 20 { result = "0$result" }
+    result
+}
+
+pub fn memory_advance_offset(mut db: bsqlite.Database, project: str, runtime: str, source: str, offset: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !memory_runtime(runtime) || !memory_project_exists(mut db, project)? { fail bsqlite.Error.Usage }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(memory_offset(offset)), bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(runtime), bsqlite.OwnedVal.text(source)]
+    if db.exec_params("UPDATE session SET offset=? WHERE project_id=? AND runtime=? AND source_id=?", args.view_of())? != 1 {
+        fail bsqlite.Error.NotFound
+    }
+}
+
+// Only the selected project's summaries are returned; Global membership never grants access
+// to another project's source evidence. Callers must authenticate project/runtime first.
+pub fn memory_evidence(mut db: bsqlite.Database, project: str, runtime: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !memory_runtime(runtime) || !memory_project_exists(mut db, project)? { fail bsqlite.Error.Usage }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(runtime)]
+    db.query_params("SELECT e.id,e.summary FROM evidence e JOIN session s ON s.id=e.session_id AND s.project_id=e.project_id WHERE e.project_id=? AND s.runtime=? ORDER BY e.id", args.view_of())?
+}
+
+pub fn memory_visible(mut db: bsqlite.Database, project: str, runtime: str, allow_global: bool) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !memory_runtime(runtime) || !memory_project_exists(mut db, project)? { fail bsqlite.Error.Usage }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(runtime), bsqlite.OwnedVal.bool(allow_global)]
+    db.query_params("SELECT i.id,v.path,v.digest FROM item i JOIN version v ON v.item_id=i.id AND v.number=i.current_version WHERE i.state='active' AND v.verdict='pass' AND (i.runtime='shared' OR i.runtime=?2) AND ((i.scope='project' AND i.project_id=?1) OR (i.scope='global' AND i.global_approved=1 AND ?3=1)) ORDER BY i.id", args.view_of())?
+}
