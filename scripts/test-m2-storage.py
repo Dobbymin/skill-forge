@@ -107,6 +107,16 @@ def check(root):
         rejected("UPDATE evidence SET project_id=?,session_id='sb',event_id='eb' WHERE id='a'", (B,))
         rejected("UPDATE event SET project_id=? WHERE id='ea'", (B,))
         rejected("UPDATE project SET common_dir='/fixture/new' WHERE id=?", (A,))
+        assert db.execute("PRAGMA recursive_triggers").fetchone() == (0,)
+        rejected("INSERT OR REPLACE INTO project SELECT id,'/fixture/replaced',railcat_id,registered_at FROM project WHERE id=?", (A,))
+        rejected("INSERT OR REPLACE INTO event SELECT id,project_id,'changed',incident_key FROM event WHERE id='ea'")
+        rejected("DELETE FROM support WHERE item_id='a'")
+        rejected("INSERT OR REPLACE INTO session SELECT id,project_id,runtime,source_id,'00000000000000000001',result FROM session WHERE id='sa'")
+        rejected("INSERT OR REPLACE INTO session SELECT 'sa-replaced',project_id,runtime,source_id,'00000000000000000001',result FROM session WHERE id='sa'")
+        rejected("INSERT OR REPLACE INTO version SELECT item_id,number,'changed.md',digest,reason,model,verdict,actor,created_at FROM version WHERE item_id='a'")
+        rejected("INSERT OR REPLACE INTO item SELECT id,'global',NULL,runtime,kind,state,1,current_version,last_used FROM item WHERE id='a'")
+        rejected("INSERT OR REPLACE INTO evidence SELECT id,project_id,session_id,event_id,'changed',observed_at FROM evidence WHERE id='a'")
+        rejected("INSERT OR REPLACE INTO support SELECT item_id,number,evidence_id,'against' FROM support WHERE item_id='a'")
         rejected("UPDATE version SET digest=? WHERE item_id='a'", ("0" * 64,))
         rejected("DELETE FROM version WHERE item_id='a'")
         rejected("UPDATE item SET current_version=2 WHERE id='a'")
@@ -114,6 +124,7 @@ def check(root):
         rejected("INSERT INTO version VALUES('a',2,'../escape',?,'reason','fixture','pass','user',1)", (DIGEST,))
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     # Separate processes: no mixed SQLite/bsqlite handles for the same inode.
+    run("replace-probe")
     run("init", okay=False)
     assert run("visible", A, "codex", "no") == "a\ns\n"
     assert run("visible", A, "codex", "yes") == "a\ng\ns\n"
@@ -128,13 +139,18 @@ def check(root):
     run("advance", A, "codex", "same", "18446744073709551615")
     run("advance", A, "codex", "same", "4", okay=False)
     with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT path,digest FROM version WHERE item_id='a'").fetchall() == [("versions/a.md", DIGEST)]
+        assert db.execute("SELECT scope,project_id FROM item WHERE id='a'").fetchall() == [("project", A)]
+        assert db.execute("SELECT summary FROM evidence WHERE id='a'").fetchall() == [("A private",)]
+        assert db.execute("SELECT polarity FROM support WHERE item_id='a'").fetchall() == [("for",)]
         assert db.execute("SELECT id,offset FROM session ORDER BY id").fetchall() == [
             ("sa", "18446744073709551615"), ("sb", "00000000000000000005"),
             ("sc", "00000000000000000005"),
         ]
-        db.execute("BEGIN EXCLUSIVE")
-        run("advance", B, "codex", "same", "6", okay=False, code=4)
-        db.rollback()
+        for mode in ("IMMEDIATE", "EXCLUSIVE"):
+            db.execute("BEGIN " + mode)
+            run("advance", B, "codex", "same", "6", okay=False, code=4)
+            db.rollback()
     # Existing source and version file stay untouched. Incomplete schema rejects reads.
     with closing(sqlite3.connect(path)) as db:
         db.execute("DROP TRIGGER support_project_insert")

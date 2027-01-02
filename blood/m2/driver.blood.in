@@ -21,6 +21,19 @@ priv fn memory_fixture_run(args: Vec<str>, schema: str) -> str needs { std.sys.F
     }
     memory_configure(mut db)?
     memory_validate(mut db, schema)?
+    if args[0] == "replace-probe" && args.len() == 1 {
+        for sql in [
+            "INSERT OR REPLACE INTO session SELECT id,project_id,runtime,source_id,'00000000000000000001',result FROM session WHERE id='sa'",
+            "INSERT OR REPLACE INTO session SELECT 'sa-replaced',project_id,runtime,source_id,'00000000000000000001',result FROM session WHERE id='sa'",
+            "INSERT OR REPLACE INTO version SELECT item_id,number,'changed.md',digest,reason,model,verdict,actor,created_at FROM version WHERE item_id='a'",
+            "INSERT OR REPLACE INTO item SELECT id,'global',NULL,runtime,kind,state,1,current_version,last_used FROM item WHERE id='a'",
+            "INSERT OR REPLACE INTO evidence SELECT id,project_id,session_id,event_id,'changed',observed_at FROM evidence WHERE id='a'",
+            "INSERT OR REPLACE INTO support SELECT item_id,number,evidence_id,'against' FROM support WHERE item_id='a'"
+        ] {
+            if !((try db.exec(sql)) is .Err(.Constraint)) { fail bsqlite.Error.Usage }
+        }
+        return ""
+    }
     if args[0] == "register" && args.len() == 3 {
         memory_register_project(mut db, args[1], args[2], 1)?
         return ""
