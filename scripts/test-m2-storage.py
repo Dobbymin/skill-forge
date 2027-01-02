@@ -212,6 +212,10 @@ def check_lifecycle(path, run):
     assert run("conflict",A,"codex","same-scope","pref-two","pref-persistent","12") == "same"
     assert state("pref-persistent")[0] == state("pref-two")[0] == "conflicted"
     assert not {"pref-persistent","pref-two"} & visible()
+    # A conflicted version cannot be activated again; new votes must not be
+    # attached to it and thereby consumed before the selected new candidate.
+    run("record-fact",A,"codex","pref-persistent","1","a5","persistent",okay=False)
+    assert run("record-fact",A,"codex","pref-persistent","1","a","persistent") == "existing"
     prepare_version("pref-persistent",2,"a5")
     prepare_version("pref-persistent",3,"a8")
     run("restore",A,"codex","pref-persistent","2","13","yes",okay=False)
