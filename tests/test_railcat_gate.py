@@ -38,6 +38,64 @@ class ReviewGate(unittest.TestCase):
             self.assertEqual(result.returncode, expected, result.stderr)
 
 
+class FinalMergeGate(unittest.TestCase):
+    def test_changed_evidence_while_waiting(self):
+        import shutil
+        with tempfile.TemporaryDirectory(prefix="sf-merge-test-") as tmp:
+            cwd = Path(tmp)
+            base_env = {"HOME": tmp, "PATH": os.environ["PATH"],
+                        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=cwd, env=base_env,
+                                      check=True, capture_output=True, timeout=10).stdout.decode().strip()
+            git("init", "-q")
+            git("-c", "user.name=Fixture", "-c", "user.email=x@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+            head = git("rev-parse", "HEAD")
+            scripts = cwd / "scripts"
+            scripts.mkdir()
+            shutil.copyfile(ROOT / "scripts/railcat-merge.sh", scripts / "railcat-merge.sh")
+            shutil.copyfile(GATE, scripts / GATE.name)
+            fake = cwd / "fake"
+            fake.mkdir()
+            upstream = cwd / "railcat" / "scripts"
+            upstream.mkdir(parents=True)
+            (upstream / "pr.sh").write_text(
+                '#!/usr/bin/env bash\nset -e\npr=$2\nhead=$(git rev-parse HEAD)\n'
+                'gh pr merge "$pr" --squash --match-head-commit "$head"\n')
+            (fake / "gh").write_text(
+                '#!/usr/bin/env python3\nimport os,sys,pathlib\n'
+                'p=pathlib.Path(os.environ["FAKE_STATE"])\n'
+                'if sys.argv[1:3] == ["pr","view"]:\n'
+                '    n=int(p.read_text()) if p.exists() else 0\n'
+                '    p.write_text(str(n+1))\n'
+                '    print(os.environ["FIRST" if n == 0 else "FINAL"])\n'
+                'elif sys.argv[1:3] == ["pr","merge"]:\n'
+                '    p.with_suffix(".merged").write_text("merged")\n'
+                'else: sys.exit(2)\n')
+            (fake / "gh").chmod(0o700)
+            gpt = marker(head, "cross", "gpt", "gpt-6.2-astra", "ultra")
+            gemini = marker(head, "cross", "gemini", "gemini-4-neon-high", "high")
+            own = marker(head, "self", "local", "self", "none")
+            def pr(lines):
+                return json.dumps({"headRefOid": head, "baseRefName": "main",
+                                   "state": "OPEN", "body": "\n".join(lines)})
+            for i, (lines, success) in enumerate((
+                ([gpt, gemini, own], True),
+                ([gpt, own], False),
+                ([gpt, gemini.replace("PASS", "BLOCK"), own], False),
+            )):
+                state = cwd / f"state-{i}"
+                env = dict(base_env, PATH=str(fake) + os.pathsep + base_env["PATH"],
+                           RAILCAT_GITHUB_DIR=str(upstream.parent), FAKE_STATE=str(state),
+                           FIRST=pr([gpt, gemini, own]), FINAL=pr(lines))
+                result = subprocess.run(["bash", scripts / "railcat-merge.sh", "99"],
+                                        cwd=cwd, env=env, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual(state.with_suffix(".merged").exists(), success)
+                self.assertEqual(state.read_text(), "2")
+
+
 class VerifyLock(unittest.TestCase):
     def test_same_checkout_and_late_end(self):
         with tempfile.TemporaryDirectory(prefix="sf-verify-test-") as tmp:

@@ -14,4 +14,4 @@ PR 본문에는 실제로 받은 독립 리뷰 결과와 자체 diff 검토를 �
 <!-- sf-review sha=0000000000000000000000000000000000000000 role=cross family=gemini model=gemini-4-neon-high effort=high verdict=PASS -->
 <!-- sf-review sha=0000000000000000000000000000000000000000 role=self family=local model=self effort=none verdict=PASS -->
 
-예시를 실제 증거로 사용하지 않는다. 리뷰어 실제 결과를 기록하고 독립 두 모델 계열 및 자체 검토가 모두 최신 HEAD를 통과해야 한다. 증거 형식은 기록의 일관성을 검사하며 리뷰어 신원을 암호학적으로 인증하지는 않는다. 수정 후 새 SHA에서 다시 리뷰한다. 병합은 최신 Railcat GitHub 스킬 디렉터리를 RAILCAT_GITHUB_DIR로 지정해 bash scripts/railcat-merge.sh <PR>로만 수행한다. 이 래퍼는 추가 증거를 검사한 뒤 기존 Railcat 게이트를 실행하며 GitHub 자체 자동병합이나 직접 gh pr merge로 우회하지 않는다.
+예시를 실제 증거로 사용하지 않는다. 리뷰어 실제 결과를 기록하고 독립 두 모델 계열 및 자체 검토가 모두 최신 HEAD를 통과해야 한다. 증거 형식은 기록의 일관성을 검사하며 리뷰어 신원을 암호학적으로 인증하지는 않는다. 수정 후 새 SHA에서 다시 리뷰한다. 병합은 최신 Railcat GitHub 스킬 디렉터리를 RAILCAT_GITHUB_DIR로 지정해 bash scripts/railcat-merge.sh <PR>로만 수행한다. 이 래퍼는 추가 증거를 시작과 실제 병합 직전에 각각 확인하고 기존 Railcat 게이트를 실행하며 GitHub 자체 자동병합이나 직접 gh pr merge로 우회하지 않는다.
