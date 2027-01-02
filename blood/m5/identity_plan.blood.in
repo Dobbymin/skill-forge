@@ -68,6 +68,10 @@ pub fn plan_identity(known: Vec<IdentityBinding>, o: IdentityObservation) -> Ide
         }
         return id_plan("mapped",p,"confirmed_move")
     }
+    // A supplied separate-fork observation contradicts an existing root or
+    // common identity. Do not resolve the contradictory facts by choosing
+    // either the old mapping or a new identity.
+    if o.fork && (!common_ids.is_empty() || !root_ids.is_empty()) { return id_ambiguous("conflicting_binding") }
     if changed_root { return id_pending("move_confirmation") }
     if !common_ids.is_empty() {
         let p=common_ids[0].clone()
