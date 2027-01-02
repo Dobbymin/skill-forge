@@ -1,0 +1,88 @@
+namespace skillforge_budget
+
+priv fn fixture_item(id: u64, version: u64, band: u64, rank: u64,
+        body: u64, framing: u64) -> BudgetItem {
+    BudgetItem{key:BudgetKey{id:id,version:version},band:band,rank:rank,
+        body:.Some(body),framing:.Some(framing)}
+}
+priv fn fixture_four(request: u64) -> Vec<BudgetItem> {
+    [fixture_item(1,1,0,1,490,10),fixture_item(2,1,1,2,498,2),
+     fixture_item(3,1,2,3,995,5),fixture_item(4,1,3,4,request-10,10)]
+}
+priv fn fixture_plan(items: Vec<BudgetItem>, seen: Vec<BudgetKey>, envelope: Option<u64>) -> BudgetPlan {
+    budget_plan(items,seen,envelope,[.Some(0),.Some(0),.Some(0),.Some(0)])
+}
+priv fn fixture_wire(name: str, plan: BudgetPlan) -> str {
+    let total=if plan.total is .Some(n) { "$n" } else { "-" }
+    let envelope=if plan.envelope is .Some(n) { "$n" } else { "-" }
+    let bands: Vec<str>=[]
+    let ids: Vec<str>=[]
+    for n in plan.bands { bands.push("$n") }
+    for key in plan.selected { ids.push("${key.id}@${key.version}") }
+    let band_text=if bands.is_empty() { "-" } else { std.text.join(bands,",") }
+    let id_text=if ids.is_empty() { "-" } else { std.text.join(ids,",") }
+    "$name\t${plan.status}\t$total\t$envelope\t$band_text\t$id_text"
+}
+
+// No command input, records, tokenizers, files or external calls. The runner
+// measures exact output from the pure planner on numeric authored fixtures.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !std.os.args().is_empty() { return 2 }
+        let rows: Vec<str>=["context-budget-preview/1"]
+        rows.push(fixture_wire("boundary_4999",fixture_plan(fixture_four(2998),[],.Some(1))))
+        rows.push(fixture_wire("boundary_5000",fixture_plan(fixture_four(2999),[],.Some(1))))
+        let excess=fixture_four(2990)
+        excess.push(fixture_item(5,1,3,99,9,1))
+        rows.push(fixture_wire("boundary_5001",fixture_plan(excess,[],.Some(1))))
+        let bands: Vec<BudgetItem>=[
+            fixture_item(1,1,0,1,450,0),fixture_item(2,1,1,2,400,0),
+            fixture_item(3,1,2,3,900,0),fixture_item(4,1,3,4,2900,0),
+            fixture_item(5,1,0,90,60,0),fixture_item(6,1,1,91,120,0),
+            fixture_item(7,1,2,92,101,0),fixture_item(8,1,3,93,101,0)]
+        rows.push(fixture_wire("band_caps",fixture_plan(bands,[],.Some(3))))
+        let global_tail: Vec<BudgetItem>=[
+            fixture_item(1,1,0,1,490,0),fixture_item(2,1,1,2,500,0),
+            fixture_item(3,1,2,3,1000,0),fixture_item(4,1,3,4,3000,0),
+            fixture_item(5,1,0,99,10,0)]
+        rows.push(fixture_wire("envelope_global_low",fixture_plan(global_tail,[],.Some(1))))
+        rows.push(fixture_wire("item_framing",fixture_plan([fixture_item(1,1,0,1,499,2)],[],.Some(1))))
+        let ties: Vec<BudgetItem>=[fixture_item(7,2,0,1,250,0),fixture_item(8,1,0,1,250,0),fixture_item(7,1,0,1,250,0)]
+        rows.push(fixture_wire("tie",fixture_plan(ties,[],.Some(0))))
+        let resumed=fixture_item(2,1,3,0,0,0)
+        resumed.body=.None
+        let before: Vec<BudgetKey>=[BudgetKey{id:2,version:1}]
+        let a=fixture_item(1,1,0,2,200,0)
+        let b=fixture_item(1,2,0,1,100,0)
+        let c=fixture_item(3,1,3,3,50,2)
+        rows.push(fixture_wire("dedup_resume",fixture_plan([a.clone(),b.clone(),a.clone(),resumed.clone(),c.clone()],before,.Some(5))))
+        rows.push(fixture_wire("permuted",fixture_plan([c.clone(),a.clone(),resumed.clone(),a.clone(),b.clone()],before,.Some(5))))
+        let unknown=fixture_item(1,1,0,1,0,0)
+        unknown.body=.None
+        rows.push(fixture_wire("missing_body",fixture_plan([unknown],[],.Some(0))))
+        let unknown_frame=fixture_item(1,1,0,1,0,0)
+        unknown_frame.framing=.None
+        rows.push(fixture_wire("missing_frame",fixture_plan([unknown_frame],[],.Some(0))))
+        rows.push(fixture_wire("missing_envelope",fixture_plan([a.clone()],[],.None)))
+        rows.push(fixture_wire("conflicting_duplicate",fixture_plan([a.clone(),fixture_item(1,1,0,2,201,0)],[],.Some(0))))
+        rows.push(fixture_wire("overflow",fixture_plan([fixture_item(1,1,0,1,18446744073709551615u64,1)],[],.Some(0))))
+        rows.push(fixture_wire("overhead_only",fixture_plan([],[],.Some(5000))))
+        rows.push(fixture_wire("overhead_too_big",fixture_plan([],[],.Some(5001))))
+        rows.push(fixture_wire("empty",fixture_plan([],[],.Some(0))))
+        // Retained counts occupy their band, not the serialization envelope.
+        rows.push(fixture_wire("retained_global_full",budget_plan([fixture_item(1,1,0,1,500,0)],[],.Some(1),[.Some(500),.Some(0),.Some(0),.Some(0)])))
+        let all_retained: Vec<Option<u64>>=[.Some(500),.Some(500),.Some(1000),.Some(3000)]
+        rows.push(fixture_wire("retained_all_caps",budget_plan([fixture_item(1,1,0,1,1,0),fixture_item(2,1,1,2,1,0),fixture_item(3,1,2,3,1,0),fixture_item(4,1,3,4,1,0)],[],.Some(0),all_retained)))
+        rows.push(fixture_wire("retained_sum_excess",budget_plan([],[],.Some(1),all_retained)))
+        rows.push(fixture_wire("retained_band_excess",budget_plan([],[],.Some(0),[.Some(501),.Some(0),.Some(0),.Some(0)])))
+        rows.push(fixture_wire("retained_unknown",budget_plan([a.clone()],[],.Some(0),[.None,.Some(0),.Some(0),.Some(0)])))
+        let additions: Vec<BudgetItem>=[fixture_item(1,1,0,1,100,0),fixture_item(2,1,1,2,300,0),fixture_item(3,1,2,3,100,0),fixture_item(4,1,3,99,100,0)]
+        rows.push(fixture_wire("retained_partial",budget_plan(additions,[],.Some(1),[.Some(400),.Some(200),.Some(900),.Some(2900)])))
+        let retained_seen=fixture_item(1,1,0,0,0,0)
+        retained_seen.body=.None
+        rows.push(fixture_wire("retained_seen",budget_plan([retained_seen,fixture_item(1,2,0,1,300,0)],[BudgetKey{id:1,version:1}],.Some(1),[.Some(200),.Some(0),.Some(0),.Some(0)])))
+        rows.push(fixture_wire("retained_shape",budget_plan([],[],.Some(0),[.Some(0),.Some(0),.Some(0)])))
+        std.sys.Stdio.write_out(std.text.join(rows,"\n"))?
+        0
+    }
+}
