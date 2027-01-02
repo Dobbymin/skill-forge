@@ -141,7 +141,12 @@ pub fn med_snapshot(mut db: bsqlite.Database, project: str, runtime: str, now_s:
         if !reflect_store_handle(eid) { return .None }
         let incident=m2_text(sources,i,2)?
         if !graph_hex64(incident) { continue }
-        if suppression_check_snapshot(mut db,project,runtime,"event",incident,now_s,.None)?!="allow" { continue }
+        let rule=match try suppression_check_snapshot(mut db,project,runtime,"event",incident,now_s,.None) {
+            .Ok(value) => value,
+            .Err(.Usage) => { return .None },
+            .Err(error) => { fail error },
+        }
+        if rule!="allow" { continue }
         let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(eid),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
         if !db.query_params("SELECT 1 FROM support s JOIN item i ON i.id=s.item_id WHERE s.evidence_id=?1 AND i.scope='project' AND i.project_id=?2 AND (i.runtime=?3 OR i.runtime='shared') LIMIT 1",key.view_of())?.is_empty() { continue }
         let one: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(eid)]

@@ -32,13 +32,14 @@ priv fn mdc_refs(i: MedItem) -> Vec<str> {
 }
 
 priv fn mdc_uncertain(s: MedSnapshot, i: MedItem) -> bool {
-    if i.version<=0 || !graph_hex64(i.digest) || (i.verdict!="pending" && i.verdict!="pass") { return true }
+    // The concrete runtime projection cannot certify a shared item's full state.
+    if i.runtime=="shared" || i.version<=0 || !graph_hex64(i.digest) || (i.verdict!="pending" && i.verdict!="pass") { return true }
     for edge in s.conflicts {
         if edge.left==i.id || edge.right==i.id { return true }
     }
     for p in i.proofs {
         if p.origin=="model" { continue }
-        if !p.known { return true }
+        if !p.known || p.polarity=="against" { return true }
         if mdc_user_category(p) && (!p.verified || p.polarity!="for") { return true }
     }
     false
@@ -96,35 +97,38 @@ pub fn med_decisions(s: MedSnapshot) -> Vec<MedFinding> {
     let ids: Vec<str>=[]
     for i in s.items { if mdc_candidate(i) { ids.push(i.id.clone()) } }
     ids.sort()
+    let candidates: Vec<MedItem>=[]
     let base: Vec<MedFinding>=[]
     for id in ids {
         let .Some(c)=mdc_find(s,id) else { continue }
+        candidates.push(c.clone())
         base.push(mdc_base(s,c))
     }
     let out: Vec<MedFinding>=[]
     for n in 0..base.len() {
         let f=base[n].clone()
-        if f.kind=="review" { out.push(f); continue }
-        let .Some(c)=mdc_find(s,f.item) else { continue }
+        let c=candidates[n].clone()
+        let refs=mdc_refs(c)
+        // A separately verified no-op skip is not a group mutation proposal.
+        if f.kind=="skip" { out.push(f); continue }
+        // Inspect the WHOLE equal-digest group before choosing a display anchor.
+        // Any uncertain member or materially different action/target makes the
+        // non-skip proposals review-only. IDs cannot settle semantic ambiguity.
+        let uniform=f.kind!="review"
         let canonical=n
-        for k in 0..n {
-            let .Some(peer)=mdc_find(s,base[k].item) else { continue }
-            if peer.runtime==c.runtime && peer.kind==c.kind && peer.digest==c.digest { canonical=k; break }
+        if graph_hex64(c.digest) {
+            for k in 0..base.len() {
+                let peer=candidates[k].clone()
+                if peer.runtime!=c.runtime || peer.kind!=c.kind || peer.digest!=c.digest { continue }
+                if base[k].kind=="review" || base[k].kind!=f.kind || base[k].target!=f.target { uniform=false }
+                if k<canonical { canonical=k }
+            }
         }
+        if !uniform { out.push(mdc_result("review",c.id,"",refs)); continue }
+        // Only coherent non-skip proposals can select a lexical anchor.
         if canonical==n { out.push(f); continue }
         let anchor=base[canonical].clone()
-        let refs=mdc_refs(c)
-        if f.kind=="skip" && anchor.kind=="skip" && f.target==anchor.target {
-            out.push(f); continue
-        }
-        // An uncertain/skipped anchor or conflicting explicit target cannot
-        // receive a reinforcement. Keep an actual same-target skip above.
-        if anchor.kind=="review" || anchor.kind=="skip" || f.kind!=anchor.kind || f.target!=anchor.target {
-            out.push(mdc_result("review",c.id,"",refs)); continue
-        }
-        let .Some(origin)=mdc_find(s,anchor.item) else {
-            out.push(mdc_result("review",c.id,"",refs)); continue
-        }
+        let origin=candidates[canonical].clone()
         let old=origin.history_ids.clone()
         if anchor.kind=="patch" {
             let .Some(target)=mdc_find(s,anchor.target) else {

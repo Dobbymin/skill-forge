@@ -214,6 +214,33 @@ def check(root, path, run):
         item('s-z-incompatible','skill',same='same-active-skill',refs=(proof('s-incompatible-proof'),))
         relation('x-shared','s-z-incompatible')
         item('z-review','skill',refs=(proof('z-good'),(proof('z-against'),'against',1,'ordinary')))
+        # Independent second project keeps normal audit output under the existing bounds.
+        def qp(name, **opts):
+            return proof(name, project=Q, **opts)
+        def qi(name, **opts):
+            return item(name,'skill',project=Q,**opts)
+        for stem, first, last in (('q-ca','create','review'),('q-cb','review','create')):
+            for letter, role in (('z',last),('a',first)):
+                n=f'{stem}-{letter}-{role}'
+                qi(n,same=stem,refs=(qp(n+'-proof'),),verdict='fail' if role=='review' else 'pass')
+        qi('q-p-target',state='active',refs=(qp('q-p-old-a'),qp('q-p-old-b')))
+        for stem, first, last in (('q-pa','create','patch'),('q-pb','patch','create')):
+            for letter, role in (('z',last),('a',first)):
+                n=f'{stem}-{letter}-{role}'
+                qi(n,same=stem,refs=(qp(n+'-proof'),))
+                if role=='patch':
+                    relation('q-p-target',n)
+        for stem, first, last in (('q-sa','skip','review'),('q-sb','review','skip')):
+            qi(stem+'-0-active',state='active',same=stem,
+               refs=(qp(stem+'-old-a'),qp(stem+'-old-b')))
+            for letter, role in (('z',last),('a',first)):
+                n=f'{stem}-{letter}-{role}'
+                qi(n,same=stem,refs=(qp(n+'-proof'),),verdict='fail' if role=='review' else 'pass')
+        qi('q-shared',runtime='shared',refs=(qp('q-shared-local'),qp('q-shared-other',runtime='codex')))
+        qi('q-opposition',refs=(qp('q-opposition-good'),
+                                (qp('q-opposition-against'),'against',1,'one_time')))
+        qi('q-global-local',refs=(qp('q-global-proof'),))
+        item('q-global-hidden','skill',project=None,runtime=RT)
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
     want = expected(
         ('duplicate','d-a','d-b',()),
@@ -257,6 +284,43 @@ def check(root, path, run):
     audit('pending', context='other')
     audit('pending', project=Q)
     audit('pending', runtime='codex')
+    assert run('secure-grant',ident('q-collect'),Q,RT,'collect','local',CTX,
+               '1',str(NOW+1),'yes')=='created'
+    second = expected(
+        ('duplicate','q-ca-a-create','q-ca-z-review',()),
+        ('duplicate','q-cb-a-review','q-cb-z-create',()),
+        ('duplicate','q-pa-a-create','q-pa-z-patch',()),
+        ('duplicate','q-pb-a-patch','q-pb-z-create',()),
+        ('duplicate','q-sa-0-active','q-sa-a-skip',()),
+        ('duplicate','q-sa-0-active','q-sa-z-review',()),
+        ('duplicate','q-sb-0-active','q-sb-a-review',()),
+        ('duplicate','q-sb-0-active','q-sb-z-skip',()),
+        ('unlinked','unlinked-foreign',None,('unlinked-foreign',)),
+        ('review','q-ca-a-create',None,('q-ca-a-create-proof',)),
+        ('review','q-ca-z-review',None,('q-ca-z-review-proof',)),
+        ('review','q-cb-a-review',None,('q-cb-a-review-proof',)),
+        ('review','q-cb-z-create',None,('q-cb-z-create-proof',)),
+        ('create','q-global-local',None,('q-global-proof',)),
+        ('review','q-opposition',None,('q-opposition-good',)),
+        ('review','q-pa-a-create',None,('q-pa-a-create-proof',)),
+        ('review','q-pa-z-patch',None,('q-pa-z-patch-proof',)),
+        ('review','q-pb-a-patch',None,('q-pb-a-patch-proof',)),
+        ('review','q-pb-z-create',None,('q-pb-z-create-proof',)),
+        ('skip','q-sa-a-skip','q-sa-0-active',('q-sa-a-skip-proof',)),
+        ('review','q-sa-z-review',None,('q-sa-z-review-proof',)),
+        ('review','q-sb-a-review',None,('q-sb-a-review-proof',)),
+        ('skip','q-sb-z-skip','q-sb-0-active',('q-sb-z-skip-proof',)),
+        ('review','q-shared',None,('q-shared-local',)),
+    )
+    audit(second,project=Q)
+    # The allowed synthetic promotion lives outside the local projection.
+    # Adding it must not disclose its presence through a different local result.
+    with _M['connection'](path,write=True) as db:
+        db.execute('INSERT INTO derived VALUES(?,?,?)',
+                   (ident('q-global-local'),ident('q-global-hidden'),'promotion'))
+    audit(second,project=Q)
+    assert run('secure-revoke',Q,ident('q-collect'),str(NOW),'yes')=='changed'
+    audit('pending',project=Q)
     assert run('secure-revoke',P,ident('collect'),str(NOW),'yes') == 'changed'
     audit('pending')
     assert not _M['query'](path,'PRAGMA foreign_key_check')
