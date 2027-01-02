@@ -155,7 +155,9 @@ def check_normal_worktrees(repo, stage, put, plan, can, env):
     normal_link = stage / "ordinary-linked"
     subprocess.run(["/usr/bin/git", "-C", str(repo), "worktree", "add",
                     "--detach", "-q", str(normal_link), "HEAD"],
-                   env=env, cwd=repo, check=True, capture_output=True, timeout=15)
+                   env={**env, "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"},
+                   cwd=repo, check=True, capture_output=True, timeout=15)
     linked_control = put(entry(901), cwd=normal_link)
     plan("registered ordinary linked worktree", [linked_control], wire(1, [can(linked_control)]))
 
