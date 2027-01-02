@@ -38,10 +38,26 @@ priv fn memory_fixture_run(args: Vec<str>, schema: str) -> str needs { std.sys.F
         ] {
             if (try db.exec(sql)) is .Ok { fail bsqlite.Error.Usage }
         }
-        for table in ["project","session","event","evidence","item","version","support"] {
+        for table in ["project","session","event","evidence","item","version","support","support_fact"] {
             if (try db.query("SELECT rowid FROM $table")) is .Ok { fail bsqlite.Error.Usage }
         }
         return ""
+    }
+    if args[0] == "record-fact" && args.len() == 7 {
+        let parsed: Option<i64> = try std.num.parse_i64(args[4])
+        let .Some(number) = parsed else { fail bsqlite.Error.Usage }
+        let changed = memory_record_fact(mut db,args[1],args[2],args[3],number,args[5],"user",args[6],true,true,true,true)?
+        return if changed { "created" } else { "existing" }
+    }
+    if args[0] == "activation" && args.len() == 5 {
+        let parsed: Option<i64> = try std.num.parse_i64(args[4])
+        let .Some(number) = parsed else { fail bsqlite.Error.Usage }
+        let result = memory_evaluate(mut db,args[1],args[2],args[3],number)?
+        return match result {
+            .Pending => "pending",
+            .Candidate => "candidate",
+            .Eligible => "eligible",
+        }
     }
     if args[0] == "register" && args.len() == 3 {
         memory_register_project(mut db, args[1], args[2], 1)?
