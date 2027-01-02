@@ -15,6 +15,12 @@ priv fn fixture_i64(value: str) -> i64 fails { bsqlite.Error } {
     n
 }
 
+priv fn fixture_approval(value: str) -> bool fails { bsqlite.Error } {
+    if value == "yes" { return true }
+    if value == "no" { return false }
+    fail bsqlite.Error.Usage
+}
+
 priv fn fixture_ids(rows: bsqlite.RowSet) -> str fails { bsqlite.Error } {
     let output = ""
     for i in 0..rows.len() {
@@ -28,7 +34,13 @@ priv fn fixture_ids(rows: bsqlite.RowSet) -> str fails { bsqlite.Error } {
 // Synthetic driver. No arguments select a database path or arbitrary SQL.
 priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
     if args.len() < 1 { fail bsqlite.Error.Usage }
-    let db = bsqlite.Database.open_rw("m2.sqlite")?
+    let reader = args[0]=="impact-plan" || args[0]=="impact-recheck" || args[0]=="suppress-check"
+    if args[0] != "init" {
+        let present: Option<std.sys.Stat> = try std.sys.Fs.lstat("m2.sqlite")
+        let .Some(st) = present else { fail bsqlite.Error.Usage }
+        if st.kind != .File { fail bsqlite.Error.Usage }
+    }
+    let db = if reader { bsqlite.Database.open("m2.sqlite")? } else { bsqlite.Database.open_rw("m2.sqlite")? }
     defer bsqlite.Database.close(move db)
     if args[0] == "init" && args.len() == 1 {
         memory_schema(mut db, schema)?
@@ -57,6 +69,30 @@ priv fn memory_fixture_run(args: Vec<str>, schema: str, payload: str) -> str nee
             if (try db.query("SELECT rowid FROM $table")) is .Ok { fail bsqlite.Error.Usage }
         }
         return ""
+    }
+    if args[0] == "derived-add" && args.len()==6 {
+        return if memory_derived_add(mut db,args[1],args[2],args[3],args[4],args[5])? { "created" } else { "existing" }
+    }
+    if args[0] == "derived-ref" && args.len()==7 {
+        return if memory_derived_ref(mut db,args[1],args[2],args[3],fixture_i64(args[4])?,args[5],args[6])? { "created" } else { "existing" }
+    }
+    if args[0] == "impact-plan" && args.len()==4 {
+        return memory_impact_plan(mut db,args[1],args[2],args[3])?
+    }
+    if args[0] == "impact-recheck" && args.len()==4 {
+        return memory_impact_recheck(mut db,args[1],args[2],args[3],payload)?
+    }
+    if args[0] == "suppress-add" && (args.len()==9 || args.len()==10) {
+        let expires: Option<i64> = if args[7]=="-" { .None } else { .Some(fixture_i64(args[7])?) }
+        let item: Option<str> = if args.len()==10 { .Some(args[9].clone()) } else { .None }
+        return suppression_add(mut db,args[1],args[2],args[3],args[4],args[5],fixture_i64(args[6])?,expires,fixture_approval(args[8])?,item)?
+    }
+    if args[0] == "suppress-check" && (args.len()==6 || args.len()==7) {
+        let evidence: Option<str> = if args.len()==7 { .Some(args[6].clone()) } else { .None }
+        return suppression_check(mut db,args[1],args[2],args[3],args[4],fixture_i64(args[5])?,evidence)?
+    }
+    if args[0] == "suppress-release" && args.len()==6 {
+        return suppression_release(mut db,args[1],args[2],args[3],fixture_i64(args[4])?,fixture_approval(args[5])?)?
     }
     if args[0] == "secure-register" && args.len()==5 {
         return if security_register(mut db,args[1],args[2],fixture_i64(args[3])?,args[4]=="yes")? { "created" } else { "denied" }
@@ -197,7 +233,19 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         if std.sys.Fs.read_text("m2.fixture")? != "synthetic M2\n" { return 2 }
         let schema = std.sys.Fs.read_text("schema.sql")?
         let args=std.os.args()
-        let payload=if args.len()>0 && (args[0]=="secure-collect" || args[0]=="secure-mask") {
+        let payload=if args.len()==4 && args[0]=="impact-recheck" {
+            // Read one byte beyond the accepted size. A truncated prefix must
+            // never match a previously generated plan. Do not trim a final LF.
+            let bytes=match try std.sys.Stdio.read_all_bytes(4194305) {
+                .Ok(data) => data,
+                .Err(_) => { return 1 },
+            }
+            if bytes.len()>4194304 { return 1 }
+            match try std.text.from_utf8_slice(bytes.view_of()) {
+                .Ok(s) => s,
+                .Err(_) => { return 1 },
+            }
+        } else if args.len()>0 && (args[0]=="secure-collect" || args[0]=="secure-mask") {
             let bytes=std.sys.Stdio.read_all_bytes(4194304)?
             std.text.from_utf8_slice(bytes.view_of())?
         } else { "" }

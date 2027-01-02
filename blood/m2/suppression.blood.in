@@ -1,0 +1,162 @@
+namespace skillforge
+
+// M2 rehearsal only. The host authenticates the concrete project/runtime and
+// supplies a trusted clock and approval; session content must never set either.
+// The caller normalizes each event, candidate or item into its stable opaque key.
+priv fn suppression_key_ok(kind: str, key: str) -> bool {
+    if (kind!="event" && kind!="candidate" && kind!="item") ||
+       key.len()!=64 || std.text.char_count(key)!=64 { return false }
+    // 64 UTF-8 bytes and 64 scalar values means every slice is one ASCII byte.
+    for i in 0..key.len() {
+        let c=key[i..i+1]
+        if (c<"0" || c>"9") && (c<"a" || c>"f") { return false }
+    }
+    true
+}
+
+priv fn suppression_reason_ok(kind: str, reason: str) -> bool {
+    reason=="explicit_ban" || (kind=="event" && reason=="incorrect_event") ||
+    (kind=="candidate" && reason=="one_time_candidate") ||
+    (kind=="item" && (reason=="duplicate" || reason=="stale"))
+}
+
+priv fn suppression_identifier(id: str) -> bool {
+    id!="" && std.text.split(id,"\0").len()==1
+}
+
+// Return the same receipt for an identical operation. A changed expiry/subject
+// at the same receipt identity is a conflict, never an UPDATE or replacement.
+pub fn suppression_add(mut db: bsqlite.Database, project: str, runtime: str, kind: str, key: str,
+        reason: str, created: i64, expires: Option<i64>, approved: bool, subject: Option<str>)
+        -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !approved || project.len()!=36 || !memory_runtime(runtime) || created<0 ||
+       !suppression_key_ok(kind,key) || !suppression_reason_ok(kind,reason) { fail bsqlite.Error.Usage }
+    if expires is .Some(end) {
+        if end<=created || reason=="explicit_ban" || reason=="stale" { fail bsqlite.Error.Usage }
+    }
+    if subject is .Some(item) {
+        if reason!="stale" || !suppression_identifier(item) { fail bsqlite.Error.Usage }
+    } else if reason=="stale" { fail bsqlite.Error.Usage }
+    let id="sp:${project}:${runtime}:${kind}:${key}:${reason}:${created}"
+    db.transaction_immediate() { mut connection =>
+        let owner: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(created)]
+        if connection.query_params("SELECT id FROM project WHERE id=?1 AND registered_at<=?2",owner.view_of())?.len()!=1 { fail bsqlite.Error.Usage }
+        let expiry_value: bsqlite.OwnedVal = if expires is .Some(end) { bsqlite.OwnedVal.Int(end) } else { .Null }
+        let bound: bsqlite.OwnedVal = if subject is .Some(item) { bsqlite.OwnedVal.text(item) } else { .Null }
+        let args: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),
+            bsqlite.OwnedVal.text(kind),bsqlite.OwnedVal.text(key),bsqlite.OwnedVal.text(reason),
+            bsqlite.OwnedVal.Int(created),expiry_value,bound,
+        ]
+        let saved=connection.query_params("SELECT id FROM suppression WHERE id=?1 AND scope='project' AND project_id=?2 AND runtime=?3 AND key_kind=?4 AND source_key=?5 AND reason=?6 AND created_at=?7 AND expires_at IS ?8 AND item_id IS ?9",args.view_of())?
+        if !saved.is_empty() { return id.clone() }
+        // The schema checks immutable scope, the subject FK and that a stale
+        // key for this project/runtime cannot be rebound to a different item.
+        if connection.exec_params("INSERT INTO suppression(id,scope,project_id,runtime,key_kind,source_key,reason,created_at,expires_at,item_id) VALUES(?1,'project',?2,?3,?4,?5,?6,?7,?8,?9)",args.view_of())? != 1 { fail bsqlite.Error.Constraint }
+        id.clone()
+    }?
+}
+
+// Separate simple bounded queries within one snapshot avoid relying on complex
+// correlated aggregate/subquery plans not supported by the pinned bsqlite.
+priv fn suppression_new_fact(mut db: bsqlite.Database, project: str, runtime: str, item: str,
+        created: i64, now: i64, proof: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scoped: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
+    let subject=db.query_params("SELECT kind,state,coalesce(current_version,0) FROM item WHERE id=?1 AND scope='project' AND project_id=?2 AND (runtime=?3 OR runtime='shared')",scoped.view_of())?
+    if subject.len()!=1 { return false }
+    let kind=m2_text(subject,0,0)?
+    let state=m2_text(subject,0,1)?
+    let current=m2_int(subject,0,2)?
+    let number=current
+    let revision: bsqlite.RowSet = if state=="archived" || (state=="candidate" && current==0) {
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item)]
+        db.query_params("SELECT number,verdict,created_at FROM version WHERE item_id=? ORDER BY number DESC LIMIT 1",args.view_of())?
+    } else {
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(current)]
+        db.query_params("SELECT number,verdict,created_at FROM version WHERE item_id=? AND number=?",args.view_of())?
+    }
+    if revision.len()!=1 || m2_text(revision,0,1)?!="pass" || m2_int(revision,0,2)?>now { return false }
+    number=m2_int(revision,0,0)?
+    if number<=0 || ((state=="archived" || current==0) && number<=current) { return false }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number),
+        bsqlite.OwnedVal.text(proof),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
+    // A proof must belong to the selected version, project and concrete runtime;
+    // invalidated and archived evidence are excluded even from historical checks.
+    let fact=db.query_params("SELECT e.event_id,e.observed_at,s.polarity,f.origin,f.category,f.verified,f.identity_known FROM support s JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id JOIN evidence e ON e.id=s.evidence_id JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id LEFT JOIN evidence_archive a ON a.evidence_id=e.id WHERE s.item_id=?1 AND s.number=?2 AND e.id=?3 AND e.project_id=?4 AND z.runtime=?5 AND x.evidence_id IS NULL AND a.evidence_id IS NULL",args.view_of())?
+    if fact.len()!=1 { return false }
+    let event=m2_text(fact,0,0)?
+    let observed=m2_int(fact,0,1)?
+    if observed<=created || observed>now || m2_text(fact,0,2)?!="for" ||
+       !m2_bool(fact,0,5)? || !m2_bool(fact,0,6)? { return false }
+    let origin=m2_text(fact,0,3)?
+    let category=m2_text(fact,0,4)?
+    if origin=="wiki" {
+        if kind!="decision" || category!="design_source" { return false }
+    } else {
+        if origin!="user" || (category!="ordinary" && category!="standing" && category!="persistent" &&
+            category!="direct_correction" && category!="resolved_failure" && category!="confirmed_decision") { return false }
+    }
+    // A handoff of a pre-suppression incident is not new information. Only
+    // caller-visible evidence influences the decision for a shared item.
+    let history: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.text(project),
+        bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.text(event),bsqlite.OwnedVal.Int(created)]
+    db.query_params("SELECT e.id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id WHERE s.item_id=?1 AND e.project_id=?2 AND z.runtime=?3 AND e.event_id=?4 AND e.observed_at<=?5 LIMIT 1",history.view_of())?.is_empty()
+}
+
+priv fn suppression_check_snapshot(mut db: bsqlite.Database, project: str, runtime: str, kind: str,
+        key: str, now: i64, evidence: Option<str>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let owner: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now)]
+    if db.query_params("SELECT id FROM project WHERE id=?1 AND registered_at<=?2",owner.view_of())?.len() != 1 { fail bsqlite.Error.Usage }
+    let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),
+        bsqlite.OwnedVal.text(kind),bsqlite.OwnedVal.text(key),bsqlite.OwnedVal.Int(now)]
+    let rows=db.query_params("SELECT z.reason,z.created_at,coalesce(z.item_id,'') FROM suppression z LEFT JOIN suppression_release r ON r.id=z.id WHERE z.scope='project' AND z.project_id=?1 AND z.runtime=?2 AND z.key_kind=?3 AND z.source_key=?4 AND z.created_at<=?5 AND (z.expires_at IS NULL OR z.expires_at>?5) AND (r.id IS NULL OR r.released_at>?5) LIMIT 513",args.view_of())?
+    if rows.len()>512 { fail bsqlite.Error.Usage }
+    let outcome="allow"
+    for i in 0..rows.len() {
+        let reason=m2_text(rows,i,0)?
+        if reason=="duplicate" { outcome="merge_only"; continue }
+        if reason=="stale" {
+            let .Some(proof)=evidence else { return "blocked" }
+            if !suppression_new_fact(mut db,project,runtime,m2_text(rows,i,2)?,m2_int(rows,i,1)?,now,proof)? { return "blocked" }
+            if outcome=="allow" { outcome="review" }
+            continue
+        }
+        return "blocked"
+    }
+    outcome
+}
+
+// The strongest live rule wins, independently of insertion order. A review
+// or merge_only outcome is a proposal, not permission to activate or mutate.
+pub fn suppression_check(mut db: bsqlite.Database, project: str, runtime: str, kind: str, key: str,
+        now: i64, evidence: Option<str>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if project.len()!=36 || !memory_runtime(runtime) || !suppression_key_ok(kind,key) || now<0 { fail bsqlite.Error.Usage }
+    if evidence is .Some(id) { if !suppression_identifier(id) { fail bsqlite.Error.Usage } }
+    let _=db.exec("BEGIN DEFERRED")?
+    match try suppression_check_snapshot(mut db,project,runtime,kind,key,now,evidence) {
+        .Ok(result) => { let _=db.exec("ROLLBACK")?; result },
+        .Err(error) => { let _=db.exec("ROLLBACK")?; fail error },
+    }
+}
+
+// Release exactly one authenticated, explicit project ban. Keeping the original
+// row and its immutable release prevents a delayed add replay from reinstating it.
+pub fn suppression_release(mut db: bsqlite.Database, project: str, runtime: str, id: str,
+        now: i64, approved: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !approved || project.len()!=36 || !memory_runtime(runtime) || !suppression_identifier(id) || now<0 { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.text(project),
+            bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.Int(now)]
+        let row=connection.query_params("SELECT coalesce(r.released_at,-1) FROM suppression z LEFT JOIN suppression_release r ON r.id=z.id WHERE z.id=?1 AND z.scope='project' AND z.project_id=?2 AND z.runtime=?3 AND z.reason='explicit_ban' AND z.created_at<=?4",key.view_of())?
+        if row.len()!=1 { fail bsqlite.Error.Usage }
+        let previous=m2_int(row,0,0)?
+        if previous>=0 {
+            if previous!=now { fail bsqlite.Error.Constraint }
+            return "released"
+        }
+        let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id),bsqlite.OwnedVal.Int(now)]
+        if connection.exec_params("INSERT INTO suppression_release(id,released_at) VALUES(?,?)",args.view_of())? != 1 { fail bsqlite.Error.Constraint }
+        "released"
+    }?
+}

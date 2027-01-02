@@ -1,0 +1,53 @@
+namespace skillforge
+
+// These operations record local, synthetic metadata only. They never read a
+// reference, promote a Global item, or modify a version body, Wiki or index.
+priv fn graph_relation(value: str) -> bool {
+    value == "derived" || value == "summary" || value == "adapted" ||
+    value == "promotion" || value == "reference"
+}
+
+priv fn graph_ref_kind(value: str) -> bool {
+    value == "wiki" || value == "index" || value == "report" || value == "artifact"
+}
+
+// Only accept a precomputed opaque handle, not a URL, path, or free-text name.
+// Check exact bytes here too: some SQL TEXT operations stop at embedded NUL.
+priv fn graph_hex64(key: str) -> bool {
+    if key.len() != 64 { return false }
+    let rest = key.clone()
+    for digit in ["0","1","2","3","4","5","6","7","8","9","a","b","c","d","e","f"] {
+        rest = std.text.replace(rest,digit,"")
+    }
+    rest == ""
+}
+
+pub fn memory_derived_add(mut db: bsqlite.Database, project: str, runtime: str, source: str, target: str, relation: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !memory_runtime(runtime) || source == "" || target == "" ||
+       source == target || !graph_relation(relation) { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let lookup: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.text(source),bsqlite.OwnedVal.text(target)]
+        // Shared input may derive a private item, never the reverse. Scope
+        // must be checked before even returning an "existing" replay receipt.
+        let pair = connection.query_params("SELECT 1 FROM item s JOIN item t ON t.id=?4 WHERE s.id=?3 AND s.scope='project' AND t.scope='project' AND s.project_id=?1 AND t.project_id=?1 AND (t.runtime='shared' OR t.runtime=?2) AND (s.runtime='shared' OR s.runtime=t.runtime)",lookup.view_of())?
+        if pair.len() != 1 { fail bsqlite.Error.Usage }
+        let edge: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(source),bsqlite.OwnedVal.text(target),bsqlite.OwnedVal.text(relation)]
+        if !connection.query_params("SELECT 1 FROM derived WHERE source_id=? AND target_id=? AND relation=?",edge.view_of())?.is_empty() { return false }
+        let _ = connection.exec_params("INSERT INTO derived(source_id,target_id,relation) VALUES(?,?,?)",edge.view_of())?
+        true
+    }?
+}
+
+pub fn memory_derived_ref(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64, kind: str, key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !memory_runtime(runtime) || item == "" || number <= 0 ||
+       !graph_ref_kind(kind) || !graph_hex64(key) { fail bsqlite.Error.Usage }
+    db.transaction_immediate() { mut connection =>
+        let lookup: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number)]
+        let version = connection.query_params("SELECT 1 FROM item i JOIN version v ON v.item_id=i.id WHERE i.scope='project' AND i.project_id=?1 AND (i.runtime='shared' OR i.runtime=?2) AND i.id=?3 AND v.number=?4",lookup.view_of())?
+        if version.len() != 1 { fail bsqlite.Error.Usage }
+        let ref_key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number),bsqlite.OwnedVal.text(kind),bsqlite.OwnedVal.text(key)]
+        if !connection.query_params("SELECT 1 FROM derived_reference WHERE item_id=? AND number=? AND kind=? AND reference_key=?",ref_key.view_of())?.is_empty() { return false }
+        let _ = connection.exec_params("INSERT INTO derived_reference(item_id,number,kind,reference_key) VALUES(?,?,?,?)",ref_key.view_of())?
+        true
+    }?
+}

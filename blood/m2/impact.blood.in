@@ -1,0 +1,210 @@
+namespace skillforge
+
+priv fn imp_line(mut out: str, line: str) fails { bsqlite.Error } {
+    if out.len()+line.len()+1>4194304 { fail bsqlite.Error.Usage }
+    if out.len()>0 { out.push("\n") }
+    out.push(line)
+}
+
+priv fn imp_id(mut db: bsqlite.Database, mask: Redactor, value: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if value=="" || value.len()>256 || std.text.split(value,"/").len()!=1 || std.text.split(value,"\\").len()!=1 { fail bsqlite.Error.Usage }
+    let .Some(safe)=security_redact(mask,value,"") else { fail bsqlite.Error.Usage }
+    let .Some(split)=security_split_risk(mask,value,"") else { fail bsqlite.Error.Usage }
+    if safe!=value || split { fail bsqlite.Error.Usage }
+    let a: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(value)]
+    // Plain tokens never start '~'. Hex is framing, not anonymization.
+    let rows=db.query_params("SELECT CASE WHEN instr(?1,char(0))=0 AND ?1 NOT GLOB '*[^A-Za-z0-9_-]*' THEN ?1 ELSE '~'||hex(?1) END",a.view_of())?
+    m2_text(rows,0,0)?
+}
+
+priv fn imp_pos(xs: Vec<str>, x: str) -> u64 {
+    for j in 0..xs.len() { if xs[j]==x { return j } }
+    xs.len()
+}
+
+// Exact maximum bipartite matching in the caller's single authorized project.
+// Left=session, right=incident, pair=qualifying link. The fixed sentinel is
+// larger than every left/right/edge index allowed by the 512-vote reader.
+priv fn imp_independent(votes: Vec<MemoryVote>, kind: str) -> i64 {
+    if votes.len()>512 { return -1 }
+    let end=1024u64
+    let left:Vec<str>=[]
+    let right:Vec<str>=[]
+    let head:Vec<u64>=[]
+    let next:Vec<u64>=[]
+    let target:Vec<u64>=[]
+    let partner_l:Vec<u64>=[]
+    let partner_r:Vec<u64>=[]
+    for v in votes {
+        if v.prior || !v.positive || !m2_valid_vote(v,kind) || !m2_qualified(v,kind) { continue }
+        let l=imp_pos(left,v.session)
+        let r=imp_pos(right,v.event)
+        if l==left.len() { left.push(v.session.clone()); head.push(end); partner_l.push(end) }
+        if r==right.len() { right.push(v.event.clone()); partner_r.push(end) }
+        next.push(head[l]); head[l]=target.len(); target.push(r)
+    }
+    let count=0i64
+    for start in 0..left.len() {
+        let seen:Vec<bool>=[]
+        let parent:Vec<u64>=[]
+        for i in 0..left.len() { seen.push(false) }
+        for i in 0..right.len() { parent.push(end) }
+        let queue:Vec<u64>=[start]
+        seen[start]=true
+        let cursor=0u64
+        let free=end
+        while cursor<queue.len() && free==end {
+            let l=queue[cursor]; cursor=cursor+1
+            let k=head[l]
+            while k!=end {
+                let r=target[k]; k=next[k]
+                if parent[r]!=end { continue }
+                parent[r]=l
+                let other=partner_r[r]
+                if other==end { free=r; break }
+                if !seen[other] { seen[other]=true; queue.push(other) }
+            }
+        }
+        if free!=end {
+            count=count+1
+            while free!=end {
+                let l=parent[free]; let old=partner_l[l]
+                partner_l[l]=free; partner_r[free]=l; free=old
+            }
+        }
+    }
+    count
+}
+
+priv fn imp_item(mut db: bsqlite.Database, mut out: str, mask: Redactor, project: str, runtime: str, evidence: str, raw: str, indirect: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scoped:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(raw),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
+    let meta=db.query_params("SELECT kind,state,runtime,coalesce(current_version,0),coalesce(last_used,-1) FROM item WHERE id=?1 AND scope='project' AND project_id=?2 AND (runtime='shared' OR runtime=?3)",scoped.view_of())?
+    if meta.len()!=1 { fail bsqlite.Error.Corrupt }
+    let id=imp_id(mut db,mask,raw)?
+    let kind=m2_text(meta,0,0)?; let state=m2_text(meta,0,1)?; let lane=m2_text(meta,0,2)?
+    let current=m2_int(meta,0,3)?; let last=m2_int(meta,0,4)?
+    imp_line(mut out,"item\t$id\t$kind\t$state\t$lane\t$current\t$last")?
+    if indirect { imp_line(mut out,"dependent\t$id\treanalyze")? }
+    let one:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(raw)]
+    let hist=db.query_params("SELECT version,to_state,seq||':'||version||':'||from_state||':'||to_state||':'||day||':'||reason FROM state_history WHERE item_id=? ORDER BY seq LIMIT 513",one.view_of())?
+    if hist.len()>512 { fail bsqlite.Error.Usage }
+    let activated:Vec<i64>=[]
+    for j in 0..hist.len() {
+        let stamp=m2_text(hist,j,2)?
+        imp_line(mut out,"history\t$id\t$stamp")?
+        if m2_text(hist,j,1)?=="active" { activated.push(m2_int(hist,j,0)?) }
+    }
+    let scope:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(raw),bsqlite.OwnedVal.text(evidence)]
+    let hi=m2_int(db.query_params("SELECT coalesce(max(number),0) FROM support WHERE item_id=? AND evidence_id=?",scope.view_of())?,0,0)?
+    let versions:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(raw),bsqlite.OwnedVal.bool(indirect),bsqlite.OwnedVal.Int(hi)]
+    let vs=db.query_params("SELECT number,digest,verdict FROM version WHERE item_id=?1 AND (?2=1 OR number<=?3) ORDER BY number LIMIT 257",versions.view_of())?
+    if vs.len()>256 { fail bsqlite.Error.Usage }
+    let fallback=0i64
+    for j in 0..vs.len() {
+        let n=m2_int(vs,j,0)?; let digest=m2_text(vs,j,1)?; let verdict=m2_text(vs,j,2)?
+        imp_line(mut out,"basis\t$id\t$n\t$digest\t$verdict")?
+        let q:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(raw),bsqlite.OwnedVal.Int(n),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
+        let facts=db.query_params("SELECT e.id,e.session_id,e.event_id,coalesce(x.marked_at,-1),s.polarity||':'||coalesce(f.origin,'-')||':'||coalesce(f.category,'-')||':'||coalesce(f.verified,-1)||':'||coalesce(f.identity_known,-1)||':'||coalesce(f.generalized,-1)||':'||coalesce(x.reason,'-')||':'||coalesce(x.marked_at,-1)||':'||coalesce(a.archived_at,-1) FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id LEFT JOIN evidence_archive a ON a.evidence_id=e.id WHERE s.item_id=?1 AND s.number=?2 AND e.project_id=?3 AND z.runtime=?4 ORDER BY e.id LIMIT 1025",q.view_of())?
+        if facts.len()>1024 { fail bsqlite.Error.Usage }
+        let direct=false; let invalid=false; let remain=0u64
+        for k in 0..facts.len() {
+            let eid=m2_text(facts,k,0)?; let bad=m2_int(facts,k,3)? >= 0
+            if eid==evidence { direct=true; invalid=bad } else if !bad { remain=remain+1 }
+            let e=imp_id(mut db,mask,eid)?; let s=imp_id(mut db,mask,m2_text(facts,k,1)?)?; let incident=imp_id(mut db,mask,m2_text(facts,k,2)?)?
+            let stamp=m2_text(facts,k,4)?
+            imp_line(mut out,"support\t$id\t$n\t$e\t$s\t$incident\t$stamp")?
+        }
+        let decision="pending"; let independent=-1i64
+        if memory_collect_votes_scoped(mut db,raw,n,.Some(evidence.clone()),project,runtime)? is .Some(votes) {
+            independent=imp_independent(votes,kind)
+            if verdict=="pass" {
+                decision=match memory_activation(kind,n.to_u64(),false,false,votes) {
+                    .Eligible => "eligible", .Candidate => "candidate", .Pending => "pending",
+                }
+            }
+        }
+        imp_line(mut out,"votes\t$id\t$n\t$decision\t$independent")?
+        let old_active=false
+        for old in activated { if old==n { old_active=true; break } }
+        if state=="active" && kind=="skill" && n<current && old_active && decision=="eligible" && !indirect { fallback=n }
+        if !direct && !indirect { continue }
+        let action="reanalyze"; let to=0i64
+        if direct {
+            if invalid || decision=="eligible" { if !indirect { action="unlink-only" } }
+            else if n==current && state=="active" {
+                if kind=="skill" && fallback>0 { action="rollback"; to=fallback } else { action="disable" }
+            }
+        }
+        imp_line(mut out,"version\t$id\t$n\t$action\t$remain\t$to")?
+        if action=="rollback" {
+            let old_pair:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(raw),bsqlite.OwnedVal.Int(to)]
+            let old_refs=db.query_params("SELECT kind,reference_key FROM derived_reference WHERE item_id=? AND number=? ORDER BY kind,reference_key LIMIT 513",old_pair.view_of())?
+            if old_refs.len()>512 { fail bsqlite.Error.Usage }
+            for r in 0..old_refs.len() {
+                let ty=m2_text(old_refs,r,0)?; let key=m2_text(old_refs,r,1)?
+                imp_line(mut out,"rollback-reference\t$id\t$to\t$ty\t$key")?
+            }
+        }
+        let pair:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(raw),bsqlite.OwnedVal.Int(n)]
+        let refs=db.query_params("SELECT kind,reference_key FROM derived_reference WHERE item_id=? AND number=? ORDER BY kind,reference_key LIMIT 513",pair.view_of())?
+        if refs.len()>512 { fail bsqlite.Error.Usage }
+        for k in 0..refs.len() {
+            let ty=m2_text(refs,k,0)?; let key=m2_text(refs,k,1)?
+            let proposal=if ty=="wiki" { "separate-approval" } else { "reanalyze" }
+            imp_line(mut out,"reference\t$id\t$n\t$ty\t$key\t$proposal")?
+        }
+    }
+}
+
+priv fn imp_snapshot(mut db: bsqlite.Database, project: str, runtime: str, evidence: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !memory_runtime(runtime) || !memory_project_exists(mut db,project)? { fail bsqlite.Error.Usage }
+    let args:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
+    let src=db.query_params("SELECT e.session_id,e.event_id,e.observed_at||':'||coalesce(x.reason,'-')||':'||coalesce(x.marked_at,-1)||':'||coalesce(a.archived_at,-1) FROM evidence e JOIN session z ON z.id=e.session_id AND z.project_id=e.project_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id LEFT JOIN evidence_archive a ON a.evidence_id=e.id WHERE e.id=?1 AND e.project_id=?2 AND z.runtime=?3",args.view_of())?
+    if src.len()!=1 { fail bsqlite.Error.NotFound }
+    let red:Option<Redactor>=try Redactor.new()
+    let .Some(mask)=red else { fail bsqlite.Error.Usage }
+    let eid=imp_id(mut db,mask,evidence)?; let sid=imp_id(mut db,mask,m2_text(src,0,0)?)?; let ev=imp_id(mut db,mask,m2_text(src,0,1)?)?; let stamp=m2_text(src,0,2)?
+    let out="impact/1\t$project\t$runtime\t$eid"
+    imp_line(mut out,"scope\tproject-runtime-only\tproposal-not-approval")?
+    imp_line(mut out,"approval\tglobal")?; imp_line(mut out,"approval\twiki")?
+    imp_line(mut out,"source\t$sid\t$ev\t$stamp")?
+    let starts=db.query_params("SELECT DISTINCT i.id FROM support s JOIN item i ON i.id=s.item_id WHERE s.evidence_id=?1 AND i.scope='project' AND i.project_id=?2 AND (i.runtime='shared' OR i.runtime=?3) ORDER BY i.id LIMIT 257",args.view_of())?
+    if starts.len()>256 { fail bsqlite.Error.Usage }
+    let nodes:Vec<str>=[]; let indirect:Vec<str>=[]
+    for k in 0..starts.len() { nodes.push(m2_text(starts,k,0)?) }
+    let pos=0u64; let total_edges=0u64
+    while pos<nodes.len() {
+        let from=nodes[pos].clone(); pos=pos+1
+        let f=imp_id(mut db,mask,from)?
+        let q:Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(from),bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime)]
+        // Filtering EACH hop prevents hidden nodes from becoming visibility bridges.
+        let edges=db.query_params("SELECT t.id,d.relation FROM derived d JOIN item t ON t.id=d.target_id WHERE d.source_id=?1 AND t.scope='project' AND t.project_id=?2 AND (t.runtime='shared' OR t.runtime=?3) ORDER BY t.id,d.relation LIMIT 1025",q.view_of())?
+        total_edges=total_edges+edges.len()
+        if edges.len()>1024 || total_edges>4096 { fail bsqlite.Error.Usage }
+        for k in 0..edges.len() {
+            let dst=m2_text(edges,k,0)?; let ty=m2_text(edges,k,1)?; let t=imp_id(mut db,mask,dst)?
+            imp_line(mut out,"edge\t$f\t$t\t$ty")?
+            if !lifecycle_contains(indirect,dst) { indirect.push(dst.clone()) }
+            if !lifecycle_contains(nodes,dst) {
+                if nodes.len()>=256 { fail bsqlite.Error.Usage }
+                nodes.push(dst.clone())
+            }
+        }
+    }
+    for id in nodes { imp_item(mut db,mut out,mask,project,runtime,evidence,id,lifecycle_contains(indirect,id))? }
+    out
+}
+
+pub fn memory_impact_plan(mut db: bsqlite.Database, project: str, runtime: str, evidence: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _=db.exec("BEGIN DEFERRED")?
+    match try imp_snapshot(mut db,project,runtime,evidence) {
+        .Ok(plan) => { let _=db.exec("ROLLBACK")?; plan },
+        .Err(error) => { let _=db.exec("ROLLBACK")?; fail error },
+    }
+}
+
+pub fn memory_impact_recheck(mut db: bsqlite.Database, project: str, runtime: str, evidence: str, expected: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if expected.len()>4194304 { fail bsqlite.Error.Usage }
+    let fresh=memory_impact_plan(mut db,project,runtime,evidence)?
+    if fresh==expected { "same" } else { "stale" }
+}
