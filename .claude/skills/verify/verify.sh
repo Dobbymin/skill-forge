@@ -19,7 +19,9 @@ die() { echo "verify: $1" >&2; exit "${2:-1}"; }
 now() { date +%s; }
 born() { ps -o lstart= -p "$1" 2>/dev/null || true; }
 clean() { [ -z "$(git -C "$top" status --porcelain --untracked-files=all)" ]; }
-mine() { [ "$(cat "$lock/owner" 2>/dev/null)" = "$top" ]; }
+run_id=${RAILCAT_VERIFY_RUN_ID:-}
+need_id() { [[ "$run_id" =~ ^[A-Za-z0-9-]{16,128}$ ]] || die "set a unique RAILCAT_VERIFY_RUN_ID for this verification"; }
+mine() { [ "$(cat "$lock/owner" 2>/dev/null)" = "$top" ] && [ "$(cat "$lock/run-id" 2>/dev/null)" = "$run_id" ]; }
 
 # short critical section around every change of the lock
 mutex() {
@@ -48,20 +50,22 @@ stop_all() {
   fi
 }
 
-need_mine() { mine || die "this checkout does not hold the lock (never taken, or the lease ran out): run begin again"; }
+need_mine() { need_id; mine || die "this checkout does not hold the lock (never taken, or the lease ran out): run begin again"; }
 
 case ${1:-} in
   begin)
+    need_id
     clean || die "uncommitted or untracked files: commit, ignore or remove them first, or the app that runs is not the commit that gets merged"
     mutex
     if [ -d "$lock" ]; then
       left=$(( $(cat "$lock/renewed") + lease - $(now) ))
-      if ! mine && [ "$left" -gt 0 ]; then die "busy: $(cat "$lock/owner"), lease ends in ${left}s unless renewed" 75; fi
+      if [ "$left" -gt 0 ]; then die "busy: $(cat "$lock/owner"), lease ends in ${left}s unless renewed" 75; fi
       stop_all
       rm -rf "$lock"
     fi
     mkdir "$lock"
     now > "$lock/renewed"; git rev-parse HEAD > "$lock/commit"; printf '%s\n' "$top" > "$lock/owner"
+    printf '%s\n' "$run_id" > "$lock/run-id"
     echo "verify: started on $(cat "$lock/commit")" ;;
   start)
     [ $# -eq 3 ] || die "usage: start <name> <command>"
