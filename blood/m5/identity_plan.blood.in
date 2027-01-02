@@ -58,6 +58,15 @@ pub fn plan_identity(known: Vec<IdentityBinding>, o: IdentityObservation) -> Ide
         }
     }
     if common_ids.len()>1 || root_ids.len()>1 { return id_ambiguous("conflicting_binding") }
+    // Distinguish contradictory known identities from an otherwise
+    // unconfirmed move before either observation can select a project.
+    if !common_ids.is_empty() && !root_ids.is_empty() && common_ids[0]!=root_ids[0] {
+        return id_ambiguous("conflicting_binding")
+    }
+    if o.local_id!="" && ((!common_ids.is_empty() && common_ids[0]!=o.local_id) ||
+                          (!root_ids.is_empty() && root_ids[0]!=o.local_id)) {
+        return id_ambiguous("conflicting_binding")
+    }
     if o.state=="moved" {
         let p=o.confirmed_project.clone()
         if p=="" || o.local_id!=p || !id_has(ids,p) || o.fork || o.clone_choice!="none" {
@@ -75,9 +84,6 @@ pub fn plan_identity(known: Vec<IdentityBinding>, o: IdentityObservation) -> Ide
     if changed_root { return id_pending("move_confirmation") }
     if !common_ids.is_empty() {
         let p=common_ids[0].clone()
-        if (!root_ids.is_empty() && root_ids[0]!=p) || (o.local_id!="" && o.local_id!=p) {
-            return id_ambiguous("conflicting_binding")
-        }
         if o.clone_choice=="separate" ||
            (o.clone_choice=="same" && o.confirmed_project!=p) ||
            (o.clone_choice=="none" && o.confirmed_project!="") {

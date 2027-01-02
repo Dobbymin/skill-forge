@@ -40,6 +40,12 @@ priv fn fixture_report() -> str {
     case_line(mut out,"move-confirmed",plan_identity(known,observation("moved","root-moved","common-moved","remote-r","project-a",false,"none","project-a")))
     case_line(mut out,"move-unconfirmed",plan_identity(known,observation("moved","root-moved","common-moved","remote-r","project-a",false,"none","")))
     case_line(mut out,"root-identity-changed",plan_identity(known,observation("verified","root-a","common-moved","remote-r","project-a",false,"none","")))
+    case_line(mut out,"mixed-root-common-local-a",plan_identity(known,observation("verified","root-a","common-b","remote-r","project-a",false,"none","")))
+    case_line(mut out,"mixed-root-common-local-b",plan_identity(known,observation("verified","root-a","common-b","remote-r","project-b",false,"none","")))
+    case_line(mut out,"mixed-root-common-no-local",plan_identity(known,observation("verified","root-a","common-b","remote-r","",false,"none","")))
+    case_line(mut out,"mixed-move-confirmation",plan_identity(known,observation("moved","root-a","common-b","remote-r","project-a",false,"none","project-a")))
+    case_line(mut out,"known-root-other-local",plan_identity(known,observation("verified","root-a","common-moved","remote-r","project-b",false,"none","")))
+    case_line(mut out,"root-move-confirmed",plan_identity(known,observation("moved","root-a","common-moved","remote-r","project-a",false,"none","project-a")))
     for state in ["deleted","missing","error","mixed","unknown"] {
         case_line(mut out,state,plan_identity(known,observation(state,"","","","",false,"none","")))
     }
