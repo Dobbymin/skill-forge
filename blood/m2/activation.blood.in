@@ -1,0 +1,196 @@
+namespace skillforge
+
+// Facts refer to redacted, authenticated evidence. Raw session content is never
+// duplicated here; the collection and permission boundaries are separate stages.
+pub struct MemoryVote {
+    pub project: str,
+    pub session: str,
+    pub event: str,
+    pub origin: str,
+    pub category: str,
+    pub positive: bool,
+    pub verified: bool,
+    pub known: bool,
+    pub generalized: bool,
+    pub prior: bool,
+}
+
+pub enum MemoryDecision {
+    Pending,
+    Candidate,
+    Eligible,
+}
+
+priv fn m2_valid_vote(v: MemoryVote, kind: str) -> bool {
+    if !v.known || v.project == "" || v.session == "" || v.event == "" { return false }
+    if v.origin == "wiki" { return kind == "decision" && v.category == "design_source" && v.verified }
+    if v.origin != "user" { return false }
+    v.category == "ordinary" || v.category == "standing" || v.category == "persistent" ||
+    v.category == "direct_correction" || v.category == "resolved_failure" || v.category == "confirmed_decision"
+}
+
+priv fn m2_independent(a: MemoryVote, b: MemoryVote) -> bool {
+    a.project != b.project || (a.session != b.session && a.event != b.event)
+}
+
+// The highest threshold is three. Search for a matching of distinct sessions
+// and incidents, not min(distinct sessions, distinct events), which can overcount.
+// More than 512 eligible edges is conservatively deferred for review.
+priv fn m2_votes(votes: Vec<MemoryVote>) -> u64 {
+    let edges = votes.clone()
+    if edges.len() > 512 { return 0 }
+    if edges.is_empty() { return 0 }
+    let best = 1u64
+    for i in 0..edges.len() {
+        for j in i+1..edges.len() {
+            if !m2_independent(edges[i],edges[j]) { continue }
+            best = 2
+            for k in j+1..edges.len() {
+                if m2_independent(edges[i],edges[k]) && m2_independent(edges[j],edges[k]) { return 3 }
+            }
+        }
+    }
+    best
+}
+
+priv fn m2_special(v: MemoryVote, kind: str) -> bool {
+    (kind == "principle" && v.origin == "user" && v.category == "standing") ||
+    (kind == "preference" && v.origin == "user" && v.category == "persistent") ||
+    (kind == "correction" && v.origin == "user" && v.category == "direct_correction") ||
+    (kind == "failure" && v.origin == "user" && v.category == "resolved_failure" && v.verified) ||
+    (kind == "decision" && ((v.origin == "user" && v.category == "confirmed_decision") ||
+                            (v.origin == "wiki" && v.category == "design_source" && v.verified)))
+}
+
+priv fn m2_qualified(v: MemoryVote, kind: str) -> bool {
+    if m2_special(v,kind) { return true }
+    if kind == "preference" { return true }
+    (kind == "principle" || kind == "procedure" || kind == "skill") && v.verified
+}
+
+pub fn memory_activation(kind: str, number: u64, global: bool, approved: bool, votes: Vec<MemoryVote>) -> MemoryDecision {
+    if number == 0 || votes.len() > 512 { return .Pending }
+    // A previous positive vote cannot be counted again. It must not suppress a
+    // fresh objection or unresolved identity in the same session or incident.
+    for v in votes {
+        if !v.known && v.origin != "model" && v.category != "rejected" { return .Pending }
+        if m2_valid_vote(v,kind) && !v.positive { return .Pending }
+    }
+    let special = false
+    let eligible: Vec<MemoryVote> = []
+    for v in votes {
+        if v.prior || !m2_valid_vote(v,kind) || !v.positive || (global && !v.generalized) || !m2_qualified(v,kind) { continue }
+        eligible.push(v.clone())
+        if m2_special(v,kind) { special = true }
+    }
+    let count = m2_votes(eligible)
+    let meets = special || (kind == "principle" && count >= 3) ||
+        (kind == "preference" && count >= 2) ||
+        (kind == "procedure" && count >= 2) ||
+        (kind == "skill" && count >= (if number == 1 { 2 } else { 3 }))
+    if !meets { return .Candidate }
+    if global {
+        let independent_projects = false
+        for i in 0..eligible.len() {
+            for j in i+1..eligible.len() {
+                if eligible[i].project != eligible[j].project && m2_independent(eligible[i],eligible[j]) {
+                    independent_projects = true
+                }
+            }
+        }
+        if !independent_projects || !approved { return .Candidate }
+    }
+    .Eligible
+}
+
+priv fn m2_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { bsqlite.Error } {
+    let .Some(value) = rows.cell(row,col) else { fail bsqlite.Error.Corrupt }
+    let .Some(s) = value.as_str() else { fail bsqlite.Error.Corrupt }
+    s.clone()
+}
+
+priv fn m2_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool fails { bsqlite.Error } {
+    let .Some(value) = rows.cell(row,col) else { fail bsqlite.Error.Corrupt }
+    let .Some(n) = value.as_i64() else { fail bsqlite.Error.Corrupt }
+    if n != 0 && n != 1 { fail bsqlite.Error.Corrupt }
+    n == 1
+}
+
+// This evaluates only the selected version and returns a decision, never
+// mutating state or granting Global approval. Earlier passed-version votes are
+// conservatively excluded until the activation history is wired in M2-03/M7.
+pub fn memory_evaluate(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64) -> MemoryDecision needs { std.sys.Fs } fails { bsqlite.Error } {
+    if number <= 0 || !memory_runtime(runtime) || !memory_project_exists(mut db, project)? { fail bsqlite.Error.Usage }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item), bsqlite.OwnedVal.Int(number)]
+    let info = db.query_params("SELECT i.kind,i.scope,coalesce(i.project_id,''),i.runtime,i.global_approved,v.verdict FROM item i JOIN version v ON v.item_id=i.id WHERE i.id=? AND v.number=?", params.view_of())?
+    if info.len() != 1 { fail bsqlite.Error.NotFound }
+    let global = m2_text(info,0,1)? == "global"
+    let expected_runtime = m2_text(info,0,3)?
+    if (!global && m2_text(info,0,2)? != project) || (expected_runtime != "shared" && expected_runtime != runtime) {
+        fail bsqlite.Error.Usage
+    }
+    if m2_text(info,0,5)? != "pass" { return .Pending }
+    let prior = db.query_params("SELECT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN version v ON v.item_id=s.item_id AND v.number=s.number WHERE s.item_id=? AND s.number<? AND v.verdict='pass' AND s.polarity='for'", params.view_of())?
+    let rows = db.query_params("SELECT e.project_id,e.session_id,e.event_id,s.polarity,f.origin,f.category,f.verified,f.identity_known,f.generalized FROM support s JOIN evidence e ON e.id=s.evidence_id LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id WHERE s.item_id=? AND s.number=?", params.view_of())?
+    if rows.len() > 512 { return .Pending }
+    let votes: Vec<MemoryVote> = []
+    for i in 0..rows.len() {
+        let .Some(origin) = rows.cell(i,4) else { fail bsqlite.Error.Corrupt }
+        if origin.is_null() { return .Pending }
+        let source_project = m2_text(rows,i,0)?
+        let session = m2_text(rows,i,1)?
+        let event = m2_text(rows,i,2)?
+        let seen = false
+        for j in 0..prior.len() {
+            if m2_text(prior,j,0)? == source_project && (m2_text(prior,j,1)? == session || m2_text(prior,j,2)? == event) { seen = true }
+        }
+        votes.push(MemoryVote {
+            project: source_project.clone(),
+            session: session.clone(),
+            event: event.clone(),
+            origin: m2_text(rows,i,4)?,
+            category: m2_text(rows,i,5)?,
+            positive: m2_text(rows,i,3)? == "for",
+            verified: m2_bool(rows,i,6)?,
+            known: m2_bool(rows,i,7)?,
+            generalized: m2_bool(rows,i,8)?,
+            prior: seen,
+        })
+    }
+    memory_activation(m2_text(info,0,0)?,number.to_u64(),global,m2_bool(info,0,4)?,votes)
+}
+
+// Both reflect and ruminate must submit the same authenticated factual record.
+// A replay is a no-op; a conflicting repeat never replaces an existing vote.
+pub fn memory_record_fact(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64, evidence: str, origin: str, category: str, positive: bool, verified: bool, known: bool, generalized: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if number <= 0 || !memory_runtime(runtime) { fail bsqlite.Error.Usage }
+    let polarity = if positive { "for" } else { "against" }
+    db.transaction_immediate() { mut connection =>
+        let scope: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item), bsqlite.OwnedVal.text(evidence), bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(runtime)]
+        let allowed = connection.query_params("SELECT i.id FROM item i JOIN evidence e ON e.id=?2 JOIN session s ON s.id=e.session_id AND s.project_id=e.project_id WHERE i.id=?1 AND e.project_id=?3 AND s.runtime=?4 AND (i.scope='global' OR i.project_id=?3) AND (i.runtime='shared' OR i.runtime=?4)", scope.view_of())?
+        if allowed.len() != 1 { fail bsqlite.Error.Usage }
+        let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item), bsqlite.OwnedVal.Int(number), bsqlite.OwnedVal.text(evidence)]
+        let saved = connection.query_params("SELECT polarity FROM support WHERE item_id=? AND number=? AND evidence_id=?", key.view_of())?
+        if saved.is_empty() {
+            let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item), bsqlite.OwnedVal.Int(number), bsqlite.OwnedVal.text(evidence), bsqlite.OwnedVal.text(polarity)]
+            let _ = connection.exec_params("INSERT INTO support VALUES(?,?,?,?)", values.view_of())?
+        } else {
+            if saved.len() != 1 || m2_text(saved,0,0)? != polarity { fail bsqlite.Error.Constraint }
+        }
+        let facts = connection.query_params("SELECT origin,category,verified,identity_known,generalized FROM support_fact WHERE item_id=? AND number=? AND evidence_id=?", key.view_of())?
+        if !facts.is_empty() {
+            if facts.len() != 1 || m2_text(facts,0,0)? != origin || m2_text(facts,0,1)? != category ||
+               m2_bool(facts,0,2)? != verified || m2_bool(facts,0,3)? != known || m2_bool(facts,0,4)? != generalized {
+                fail bsqlite.Error.Constraint
+            }
+            return false
+        }
+        let values: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(item), bsqlite.OwnedVal.Int(number), bsqlite.OwnedVal.text(evidence),
+            bsqlite.OwnedVal.text(origin), bsqlite.OwnedVal.text(category), bsqlite.OwnedVal.bool(verified),
+            bsqlite.OwnedVal.bool(known), bsqlite.OwnedVal.bool(generalized),
+        ]
+        let _ = connection.exec_params("INSERT INTO support_fact VALUES(?,?,?,?,?,?,?,?)", values.view_of())?
+        true
+    }?
+}

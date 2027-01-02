@@ -16,7 +16,7 @@ DIGEST = hashlib.sha256(b"fixture body").hexdigest()
 def build(root):
     source = REPO / "blood"
     for name, target in (("model.blood.in", "model.blood"), ("driver.blood.in", "main.blood"),
-                         ("schema.sql", "schema.sql")):
+                         ("activation.blood.in", "activation.blood"), ("schema.sql", "schema.sql")):
         shutil.copyfile(source / "m2" / name, root / target)
     manifest = (source / "package.blood").read_text().replace(
         'deps: [Dep { name: "regex", source: .Blood }]',
@@ -28,6 +28,126 @@ def build(root):
         "      test_only: true\n", ""))
     subprocess.run(["blood", "build", "--frozen"], cwd=root, check=True, timeout=900)
     (root / "m2.fixture").write_text("synthetic M2\n")
+
+
+def check_activation(path, run):
+    """T04: exact version facts and session/incident matching, no model calls."""
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        for sid in ("s2", "s3", "s4"):
+            db.execute("INSERT INTO session VALUES(?,?,'codex',?,'00000000000000000005','done')",
+                       (sid, A, sid))
+        for eid in ("e2", "e3", "e4"):
+            db.execute("INSERT INTO event VALUES(?,?,'task',?)", (eid, A, eid))
+        for eid, sid, event in [
+            ("a2", "sa", "e2"), ("a3", "s2", "ea"), ("a4", "s2", "e2"),
+            ("a5", "s3", "e3"), ("a6", "sa", "e3"), ("a7", "s3", "ea"),
+            ("a8", "s4", "e4"),
+        ]:
+            db.execute("INSERT INTO evidence VALUES(?,?,?,?, 'synthetic fact',1)",
+                       (eid, A, sid, event))
+
+        def fact(eid, origin="user", category="ordinary", verified=1, known=1, generalized=1, polarity="for"):
+            return (eid, origin, category, verified, known, generalized, polarity)
+
+        def version(name, number, verdict="pass"):
+            db.execute("INSERT INTO version VALUES(?,?,?,?,'reason','fixture',?,'user',1)",
+                       (name, number, f"versions/{name}-{number}.md", DIGEST, verdict))
+
+        def attach(name, number, facts):
+            for eid, origin, category, verified, known, generalized, polarity in facts:
+                db.execute("INSERT INTO support VALUES(?,?,?,?)", (name, number, eid, polarity))
+                db.execute("INSERT INTO support_fact VALUES(?,?,?,?,?,?,?,?)",
+                           (name, number, eid, origin, category, verified, known, generalized))
+
+        cases = []
+        def case(name, kind, facts, result, number=1, scope="project", approved=0, verdict="pass", prior=()):
+            db.execute("INSERT INTO item(id,scope,project_id,runtime,kind,global_approved) VALUES(?,?,?,'shared',?,?)",
+                       (name, scope, A if scope == "project" else None, kind, approved))
+            if number > 1:
+                version(name, 1)
+                attach(name, 1, prior)
+            version(name, number, verdict)
+            attach(name, number, facts)
+            cases.append((name, str(number), result))
+
+        case("p-standing", "principle", [fact("a", category="standing", verified=0)], "eligible")
+        case("p-two", "principle", [fact("a"), fact("a4")], "candidate")
+        case("p-three", "principle", [fact("a"), fact("a4"), fact("a5")], "eligible")
+        case("p-unverified", "principle", [fact("a"), fact("a4"), fact("a5", verified=0)], "candidate")
+        # Three distinct sessions and events but maximum matching is only two.
+        case("p-hall", "principle", [fact(i) for i in ("a","a2","a6","a3","a7")], "candidate")
+        case("pref-persistent", "preference", [fact("a", category="persistent")], "eligible")
+        case("pref-two", "preference", [fact("a"), fact("a4")], "eligible")
+        case("pref-handoff", "preference", [fact("a"), fact("c"), fact("a3")], "candidate")
+        case("pref-resume", "preference", [fact("a"), fact("a2")], "candidate")
+        case("pref-inferred", "preference", [fact("a", category="inferred"), fact("a4", origin="model")], "candidate")
+        case("pref-temporary", "preference", [fact("a", category="one_time")], "candidate")
+        case("correction", "correction", [fact("a", category="direct_correction")], "eligible")
+        case("quoted", "correction", [fact("a", category="quotation")], "candidate")
+        case("failure", "failure", [fact("a", category="resolved_failure")], "eligible")
+        case("failure-unverified", "failure", [fact("a", category="resolved_failure", verified=0)], "candidate")
+        case("failure-unconfirmed", "failure", [fact("a", category="unconfirmed")], "candidate")
+        case("decision", "decision", [fact("a", category="confirmed_decision")], "eligible")
+        case("decision-design", "decision", [fact("a", origin="wiki", category="design_source")], "eligible")
+        case("decision-model", "decision", [fact("a", origin="model", category="confirmed_decision")], "candidate")
+        case("procedure", "procedure", [fact("a"), fact("a4")], "eligible")
+        case("procedure-resume", "procedure", [fact("a"), fact("a2")], "candidate")
+        case("procedure-unverified", "procedure", [fact("a"), fact("a4", verified=0)], "candidate")
+        case("new-skill", "skill", [fact("a"), fact("a4")], "eligible")
+        case("patch-two", "skill", [fact("a"), fact("a4")], "candidate", number=2)
+        case("patch-three", "skill", [fact("a"), fact("a4"), fact("a5")], "eligible", number=2)
+        case("patch-old", "skill", [fact("a3"), fact("a4"), fact("a5")], "candidate",
+             number=2, prior=[fact("a")])
+        case("patch-prior-negative", "skill", [fact("a4"), fact("a5"), fact("a8"), fact("a3", polarity="against")], "pending",
+             number=2, prior=[fact("a")])
+        case("patch-prior-unknown", "skill", [fact("a4"), fact("a5"), fact("a8"), fact("a3", known=0)], "pending",
+             number=2, prior=[fact("a")])
+        case("global-unverified-project", "procedure", [fact("a"), fact("a4"), fact("b", verified=0)], "candidate",
+             scope="global", approved=1)
+        case("global-verified-project", "procedure", [fact("a"), fact("a4"), fact("b")], "eligible",
+             scope="global", approved=1)
+        case("global-correction-irrelevant", "correction", [fact("a", category="direct_correction"), fact("b")], "candidate", scope="global", approved=1)
+        case("global-correction-direct", "correction", [fact("a", category="direct_correction"), fact("b", category="direct_correction")], "eligible", scope="global", approved=1)
+        case("global-failure-unverified", "failure", [fact("a", category="resolved_failure"), fact("b", category="resolved_failure", verified=0)], "candidate", scope="global", approved=1)
+        case("global-decision-irrelevant", "decision", [fact("a", category="confirmed_decision"), fact("b")], "candidate", scope="global", approved=1)
+        case("global-standing", "principle", [fact("a", category="standing", verified=0), fact("b")], "eligible", scope="global", approved=1)
+        case("identity-unknown", "preference", [fact("a"), fact("a4", known=0)], "pending")
+        case("negative", "preference", [fact("a"), fact("a4"), fact("a5", polarity="against")], "pending")
+        case("rejected", "preference", [fact("a"), fact("a4", category="rejected")], "candidate")
+        case("validation-pending", "preference", [fact("a", category="persistent")], "pending", verdict="pending")
+        case("global-unapproved", "preference", [fact("a"), fact("b")], "candidate", scope="global")
+        case("global-approved", "preference", [fact("a"), fact("b")], "eligible", scope="global", approved=1)
+        case("global-one-project", "preference", [fact("a"), fact("a4")], "candidate", scope="global", approved=1)
+        case("global-private", "preference", [fact("a"), fact("b", generalized=0)], "candidate", scope="global", approved=1)
+        # Actual Blood record operation used by both collection paths.
+        case("record-repeat", "preference", [], "eligible")
+        case("missing-fact", "preference", [], "pending")
+        db.execute("INSERT INTO support VALUES('missing-fact',1,'a','for')")
+        db.commit()
+        try:
+            db.execute("INSERT OR REPLACE INTO support_fact VALUES('p-standing',1,'a','model','ordinary',0,1,1)")
+            db.commit()
+        except sqlite3.IntegrityError:
+            db.rollback()
+        else:
+            raise AssertionError("support fact overwritten")
+    assert run("record-fact", A, "codex", "record-repeat", "1", "a", "persistent") == "created"
+    assert run("record-fact", A, "codex", "record-repeat", "1", "a", "persistent") == "existing"
+    run("record-fact", A, "codex", "record-repeat", "1", "a", "ordinary", okay=False)
+    run("record-fact", A, "codex", "record-repeat", "1", "b", "persistent", okay=False)
+    run("record-fact", B, "codex", "record-repeat", "1", "a", "persistent", okay=False)
+    run("record-fact", A, "claude_code", "record-repeat", "1", "a", "persistent", okay=False)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT evidence_id,category FROM support_fact WHERE item_id='record-repeat'").fetchall() == [("a", "persistent")]
+        assert db.execute("SELECT evidence_id FROM support WHERE item_id='record-repeat'").fetchall() == [("a",)]
+    before = hashlib.sha256(path.read_bytes()).digest()
+    for name, number, result in cases:
+        assert run("activation", A, "codex", name, number) == result, name
+        assert run("activation", A, "codex", name, number) == result, name
+    run("activation", B, "codex", "pref-two", "1", okay=False)
+    assert hashlib.sha256(path.read_bytes()).digest() == before
+    print(f"T04: {len(cases)} activation cases; repeated decisions preserved storage")
 
 
 def check(root):
@@ -123,7 +243,7 @@ def check(root):
             else:
                 db.rollback()
                 raise AssertionError("implicit rowid operation accepted")
-        for table in ("project", "session", "event", "evidence", "item", "version", "support"):
+        for table in ("project", "session", "event", "evidence", "item", "version", "support", "support_fact"):
             try:
                 db.execute(f"SELECT rowid FROM {table}")
             except sqlite3.OperationalError as error:
@@ -186,6 +306,7 @@ def check(root):
             db.execute("BEGIN " + mode)
             run("advance", B, "codex", "same", "6", okay=False, code=4)
             db.rollback()
+    check_activation(path, run)
     # Existing source and version file stay untouched. Incomplete schema rejects reads.
     with closing(sqlite3.connect(path)) as db:
         db.execute("DROP TRIGGER support_project_insert")
