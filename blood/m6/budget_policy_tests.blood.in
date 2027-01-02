@@ -1,0 +1,153 @@
+namespace skillforge_budget
+
+priv fn sample(percent: Option<i64>, bound: Option<BudgetCaps>) -> BudgetPlan {
+    budget_plan(percent,budget_unmeasured_counts(),budget_empty_layer(),
+        budget_empty_layer(),budget_empty_layer(),bound)
+}
+priv fn caps_are(plan: BudgetPlan,a: i64,c: i64,w: i64,r: i64) -> bool {
+    let .Some(limits)=plan.limits else { return false }
+    limits.caps.analysis_day==a && limits.caps.cross_day==c &&
+        limits.caps.cleanup_week==w && limits.caps.retries_task==r
+}
+priv fn unknown_headroom(plan: BudgetPlan) -> bool {
+    plan.headroom.analysis_day==.None && plan.headroom.cross_day==.None &&
+        plan.headroom.cleanup_week==.None && plan.headroom.retries_task==.None
+}
+priv fn is_pending(plan: BudgetPlan) -> bool {
+    (plan.mode is .Pending) && (plan.limits is .None) && unknown_headroom(plan)
+}
+
+test "M6-02 fixed percentage thresholds and numeric limits" {
+    assert sample(.Some(0),.None).mode is .Stop
+    assert sample(.Some(9),.None).mode is .Stop
+    assert sample(.Some(10),.None).mode is .Manual
+    assert sample(.Some(19),.None).mode is .Manual
+    assert sample(.Some(20),.None).mode is .Reduced
+    assert sample(.Some(49),.None).mode is .Reduced
+    assert sample(.Some(50),.None).mode is .Normal
+    assert sample(.Some(100),.None).mode is .Normal
+    // Mode does not fabricate a reduced batch size or executable capacity.
+    for n in [0i64,9i64,10i64,19i64,20i64,49i64,50i64,100i64] {
+        let plan=sample(.Some(n),.None)
+        assert caps_are(plan,10,5,1,2)
+        assert unknown_headroom(plan)
+    }
+}
+
+test "M6-02 unknown balance requires an explicit conservative tuple" {
+    let no_bound=sample(.None,.None)
+    assert no_bound.mode is .Stop
+    assert unknown_headroom(no_bound)
+    let bound=BudgetCaps{analysis_day:3,cross_day:2,cleanup_week:0,retries_task:1}
+    let conservative=sample(.None,.Some(bound.clone()))
+    assert conservative.mode is .Conservative
+    assert caps_are(conservative,3,2,0,1)
+    assert unknown_headroom(conservative)
+    let above=BudgetCaps{analysis_day:11,cross_day:8,cleanup_week:2,retries_task:3}
+    assert caps_are(sample(.None,.Some(above)),10,5,1,2)
+    assert caps_are(sample(.Some(50),.Some(bound)),10,5,1,2)
+}
+
+test "M6-02 explicit layers narrow caps and intersect fixture categories" {
+    let global=budget_empty_layer()
+    global.analysis_day=.Some(6)
+    global.cross_day=.Some(4)
+    global.cleanup_week=.Some(0)
+    global.retries_task=.Some(1)
+    global.cross=.Some(false)
+    let project=budget_empty_layer()
+    project.analysis_day=.Some(10)
+    project.cross_day=.Some(3)
+    project.cleanup_week=.Some(1)
+    project.cross=.Some(true)
+    let cli=budget_empty_layer()
+    cli.analysis_day=.Some(4)
+    cli.cross_day=.Some(99)
+    cli.cleanup_week=.Some(1)
+    cli.retries_task=.Some(99)
+    cli.cross=.Some(true)
+    let plan=budget_plan(.Some(50),budget_unmeasured_counts(),global,project,cli,.None)
+    assert plan.mode is .Normal
+    assert caps_are(plan,4,0,0,1)
+    let .Some(limits)=plan.limits else { assert false; return }
+    assert limits.kinds.analysis && !limits.kinds.cross && limits.kinds.cleanup && limits.kinds.retries
+    let tight=BudgetCaps{analysis_day:3,cross_day:5,cleanup_week:1,retries_task:2}
+    let unknown=budget_plan(.None,budget_unmeasured_counts(),global,project,cli,.Some(tight))
+    assert unknown.mode is .Conservative
+    assert caps_are(unknown,3,0,0,1)
+}
+
+test "M6-02 missing layer preserves values and child cannot reenable a disabled category" {
+    let global=budget_empty_layer()
+    global.analysis=.Some(false)
+    global.analysis_day=.Some(2)
+    global.cross_day=.Some(2)
+    let project=budget_empty_layer()
+    project.analysis=.Some(true)
+    let cli=budget_empty_layer()
+    cli.analysis=.Some(true)
+    cli.analysis_day=.Some(10)
+    cli.cross_day=.Some(5)
+    let plan=budget_plan(.Some(70),budget_unmeasured_counts(),global,project,cli,.None)
+    assert caps_are(plan,0,2,1,2)
+    let .Some(limits)=plan.limits else { assert false; return }
+    assert !limits.kinds.analysis
+    assert unknown_headroom(plan)
+}
+
+test "M6-02 measured counts clamp headroom and unmeasured stays absent" {
+    let used=BudgetCounts{analysis_day:.Some(3),cross_day:.Some(9),cleanup_week:.Some(0),
+        retries_task:.Some(9223372036854775807i64)}
+    let plan=budget_plan(.Some(19),used,budget_empty_layer(),budget_empty_layer(),budget_empty_layer(),.None)
+    assert plan.mode is .Manual
+    assert plan.headroom.analysis_day==.Some(7)
+    assert plan.headroom.cross_day==.Some(0)
+    assert plan.headroom.cleanup_week==.Some(1)
+    assert plan.headroom.retries_task==.Some(0)
+    let some=BudgetCounts{analysis_day:.None,cross_day:.Some(0),cleanup_week:.Some(1),retries_task:.None}
+    let zero=budget_plan(.Some(9),some,budget_empty_layer(),budget_empty_layer(),budget_empty_layer(),.None)
+    assert zero.mode is .Stop
+    assert zero.headroom.analysis_day==.None
+    assert zero.headroom.cross_day==.Some(5)
+    assert zero.headroom.cleanup_week==.Some(0)
+    assert zero.headroom.retries_task==.None
+    let bound=BudgetCaps{analysis_day:0,cross_day:2,cleanup_week:0,retries_task:0}
+    let unknown=budget_plan(.None,some,budget_empty_layer(),budget_empty_layer(),budget_empty_layer(),.Some(bound))
+    assert unknown.mode is .Conservative
+    assert unknown.headroom.analysis_day==.None
+    assert unknown.headroom.cross_day==.Some(2)
+    assert unknown.headroom.cleanup_week==.Some(0)
+    assert unknown.headroom.retries_task==.None
+}
+
+test "M6-02 invalid input is pending without effective values" {
+    assert is_pending(sample(.Some(-1),.None))
+    assert is_pending(sample(.Some(101),.None))
+    let bad=BudgetCounts{analysis_day:.None,cross_day:.Some(-1),cleanup_week:.None,retries_task:.None}
+    assert is_pending(budget_plan(.Some(50),bad,budget_empty_layer(),budget_empty_layer(),budget_empty_layer(),.None))
+    let global=budget_empty_layer()
+    global.retries_task=.Some(-1)
+    let cli=budget_empty_layer()
+    cli.retries_task=.Some(0)
+    assert is_pending(budget_plan(.Some(100),budget_unmeasured_counts(),global,budget_empty_layer(),cli,.None))
+    let bound=BudgetCaps{analysis_day:3,cross_day:-1,cleanup_week:0,retries_task:1}
+    assert is_pending(sample(.None,.Some(bound.clone())))
+    assert is_pending(sample(.Some(60),.Some(bound)))
+}
+
+test "M6-02 repeated arithmetic never consumes supplied counts" {
+    let layer=budget_empty_layer()
+    layer.analysis_day=.Some(4)
+    let used=BudgetCounts{analysis_day:.Some(1),cross_day:.Some(0),
+        cleanup_week:.Some(1),retries_task:.Some(2)}
+    for _ in 0..3 {
+        let plan=budget_plan(.Some(50),used,layer,budget_empty_layer(),budget_empty_layer(),.None)
+        assert plan.mode is .Normal
+        assert caps_are(plan,4,5,1,2)
+        assert plan.headroom.analysis_day==.Some(3)
+        assert plan.headroom.cross_day==.Some(5)
+        assert plan.headroom.cleanup_week==.Some(0)
+        assert plan.headroom.retries_task==.Some(0)
+    }
+    assert layer.analysis_day==.Some(4) && used.analysis_day==.Some(1)
+}
