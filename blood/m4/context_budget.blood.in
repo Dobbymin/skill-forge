@@ -51,11 +51,12 @@ priv struct BudgetOrder {
 
 // Bands are 0=Global, 1=Project, 2=index, 3=request. Smaller rank wins;
 // equal ranks use numeric synthetic source ID and version. Whole items only.
-// Supplied frame costs belong to their item/band, while the fixed envelope
-// is counted once in the total. No actual tokenizer or collection occurs.
+// Supplied frame costs belong to their item/band, retained context occupies
+// its original band, and the fixed envelope is counted once in the total.
+// No actual tokenizer or collection occurs.
 pub fn budget_plan(items: Vec<BudgetItem>, seen: Vec<BudgetKey>,
-        envelope: Option<u64>) -> BudgetPlan {
-    if items.len()>256 || seen.len()>256 { return budget_stop("pending") }
+        envelope: Option<u64>, retained: Vec<Option<u64>>) -> BudgetPlan {
+    if items.len()>256 || seen.len()>256 || retained.len()!=4 { return budget_stop("pending") }
     for key in seen { if key.id==0 || key.version==0 { return budget_stop("pending") } }
     let unique: Vec<BudgetItem>=[]
     for item in items {
@@ -71,10 +72,23 @@ pub fn budget_plan(items: Vec<BudgetItem>, seen: Vec<BudgetKey>,
     }
     let .Some(fixed)=envelope else { return budget_stop("manual_pending") }
     if fixed>5000 { return budget_stop("pending") }
+    let caps: Vec<u64>=[500,500,1000,3000]
+    let counts: Vec<u64>=[]
+    let total=fixed
+    // Retained context is fixed occupancy: removing new items cannot repair
+    // an already exceeded band or aggregate, and unknown occupancy is manual.
+    for b in 0..caps.len() {
+        let .Some(n)=retained[b] else { return budget_stop("manual_pending") }
+        if n>caps[b] { return budget_stop("pending") }
+        let .Some(sum)=budget_add(total,n) else { return budget_stop("pending") }
+        total=sum
+        counts.push(n)
+    }
+    if total>5000 { return budget_stop("pending") }
     let ranks: Vec<BudgetOrder>=[]
     for item in unique {
         // Already-included synthetic versions are not re-included. They do
-        // not need a new supplied count because they contribute zero here.
+        // not need a new supplied count. Any retained occupancy is separate.
         if budget_contains(seen,item.key) { continue }
         let .Some(body)=item.body else { return budget_stop("manual_pending") }
         let .Some(framing)=item.framing else { return budget_stop("manual_pending") }
@@ -82,10 +96,7 @@ pub fn budget_plan(items: Vec<BudgetItem>, seen: Vec<BudgetKey>,
         ranks.push(BudgetOrder{rank:item.rank,id:item.key.id,version:item.key.version,band:item.band,cost:cost})
     }
     ranks.sort()
-    let caps: Vec<u64>=[500,500,1000,3000]
-    let counts: Vec<u64>=[0,0,0,0]
     let keep: Vec<bool>=[]
-    let total=fixed
     for row in ranks {
         let .Some(next)=budget_add(counts[row.band],row.cost) else { return budget_stop("pending") }
         let .Some(sum)=budget_add(total,row.cost) else { return budget_stop("pending") }

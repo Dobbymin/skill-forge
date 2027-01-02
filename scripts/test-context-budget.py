@@ -28,7 +28,15 @@ conflicting_duplicate	pending	-	-	-	-
 overflow	pending	-	-	-	-
 overhead_only	planned	5000	5000	0,0,0,0	-
 overhead_too_big	pending	-	-	-	-
-empty	planned	0	0	0,0,0,0	-""".encode("ascii")
+empty	planned	0	0	0,0,0,0	-
+retained_global_full	planned	501	1	500,0,0,0	-
+retained_all_caps	planned	5000	0	500,500,1000,3000	-
+retained_sum_excess	pending	-	-	-	-
+retained_band_excess	pending	-	-	-	-
+retained_unknown	manual_pending	-	-	-	-
+retained_partial	planned	4901	1	500,500,1000,2900	1@1,2@1,3@1
+retained_seen	planned	501	1	500,0,0,0	1@2
+retained_shape	pending	-	-	-	-""".encode("ascii")
 
 
 def check():
@@ -77,7 +85,7 @@ def check():
             assert not any(home.iterdir()), "preview left synthetic HOME files"
         print(result.stdout.decode("ascii"))
     assert not Path(name).exists(), "private fixture package cleanup failed"
-    print("17 exact numeric cases x2, isolated fixture cleanup, PASS")
+    print("25 exact numeric cases x2, isolated fixture cleanup, PASS")
 
 
 if __name__ == "__main__":
