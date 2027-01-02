@@ -236,7 +236,7 @@ priv fn security_collapse(text: str) -> str {
 // M2 treats every authorization scheme as sensitive, including folded headers.
 // M0's reference mask remains unchanged.
 priv fn security_headers(text: str) -> Option<str> {
-    let rule: Option<regex.Matcher> = try regex.Matcher.compile("(?i)(\\bauthorization[ \\t]*:[ \\t]*)[^\\r\\n]*(?:\\r?\\n[ \\t]+[^\\r\\n]*)*",regex.CompileOptions{budget:.Runtime})
+    let rule: Option<regex.Matcher> = try regex.Matcher.compile("(?i)(\\bauthorization[ \\t]*:[ \\t]*)(?:[^\\r\\n]+|(?:\\r\\n|\\r|\\n)+[^\\r\\n]+)?(?:(?:\\r\\n|\\r|\\n)[ \\t]+[^\\r\\n]*)*",regex.CompileOptions{budget:.Runtime})
     let .Some(matcher)=rule else { return .None }
     let output=""
     let start=0u64
@@ -253,14 +253,48 @@ priv fn security_headers(text: str) -> Option<str> {
 }
 
 priv fn security_redact(redactor: Redactor, text: str, home: str) -> Option<str> {
-    let .Some(headers)=security_headers(text) else { return .None }
-    let masked: Option<str> = try redactor.redact(headers,home)
-    masked
+    let masked: Option<str> = try redactor.redact(text,home)
+    let .Some(base)=masked else { return .None }
+    security_headers(base)
 }
 
-// Mask before truncation; test logical lines even when supplied in one string.
-// Comparing each compact form with its already-masked counterpart distinguishes
-// known complete matches from newly discovered fragments.
+// Preserve every logical start as a potential token boundary. A bounded
+// report can be checked without quadratic work on untrusted large inputs;
+// larger multiline reports are withheld instead of silently skipping a scan.
+priv fn security_split_risk(redactor: Redactor, joined: str, home: str) -> Option<bool> {
+    let logical=std.text.replace(std.text.replace(joined,"\r\n","\n"),"\r","\n")
+    for separator in [""," "," "] { logical=std.text.replace(logical,separator,"\n") }
+    let lines=std.text.split(logical,"\n")
+    if lines.len()<2 { return .Some(false) }
+    if lines.len()>128 || logical.len()>65536 { return .Some(true) }
+    let label: Option<regex.Matcher> = try regex.Matcher.compile("(?i)\\bauthorization[ \\t]*:",regex.CompileOptions{budget:.Runtime})
+    let .Some(auth)=label else { return .None }
+    let continuation: Option<regex.Matcher> = try regex.Matcher.compile("(?im)\\bauthorization[ \\t]*:[^\\n]*\\n(?:[ \\t]*\\n)*[ \\t]*[A-Za-z0-9._~+/=-]+[ \\t]*(?:\\n|\\z)",regex.CompileOptions{budget:.Runtime})
+    let .Some(folded)=continuation else { return .None }
+    if !folded.captures_all(logical).is_empty() { return .Some(true) }
+    let start=0u64
+    for line in lines {
+        let suffix=logical[start..logical.len()].clone()
+        start=start+line.len()+1
+        let base: Option<str> = try redactor.redact(suffix,home)
+        let .Some(masked)=base else { return .None }
+        let count=auth.captures_all(suffix).len()
+        for (raw,known) in [(security_join_lines(suffix,false),security_join_lines(masked,false)),
+                            (security_join_lines(suffix,true),security_join_lines(masked,true)),
+                            (std.text.replace(suffix,"\n"," "),std.text.replace(masked,"\n"," ")),
+                            (security_collapse(suffix),security_collapse(masked))] {
+            // The label-only rule detects newly reconstructed arbitrary-scheme
+            // headers without swallowing an unrelated following report line.
+            if auth.captures_all(raw).len()>count { return .Some(true) }
+            let result: Option<str> = try redactor.redact(raw,home)
+            let .Some(probe)=result else { return .None }
+            if probe!=raw && probe!=known { return .Some(true) }
+        }
+    }
+    .Some(false)
+}
+
+// Mask before truncation. On an ambiguous split, withhold all fragments.
 pub fn security_mask_summary(parts: Vec<str>, home: str, limit: u64) -> Option<str> {
     if limit==0 || limit>65536 || parts.is_empty() { return .None }
     let size=0u64
@@ -273,18 +307,8 @@ pub fn security_mask_summary(parts: Vec<str>, home: str, limit: u64) -> Option<s
     let filter: Option<Redactor> = try Redactor.new()
     let .Some(redactor)=filter else { return .None }
     let .Some(s)=security_redact(redactor,joined,home) else { return .None }
-    let text=s.clone()
-    if std.text.split(joined,"\n").len()>1 {
-        let base: Option<str> = try redactor.redact(joined,home)
-        let .Some(masked)=base else { return .None }
-        for (raw,known) in [(security_join_lines(joined,false),security_join_lines(masked,false)),
-                            (security_join_lines(joined,true),security_join_lines(masked,true)),
-                            (security_collapse(joined),security_collapse(masked))] {
-            let result: Option<str> = try redactor.redact(raw,home)
-            let .Some(probe)=result else { return .None }
-            if probe!=raw && probe!=known { text="[REDACTED_SPLIT]" }
-        }
-    }
+    let .Some(split)=security_split_risk(redactor,joined,home) else { return .None }
+    let text=if split { "[REDACTED_SPLIT]" } else { s.clone() }
     let clipped=text[0..sj_offset(text,limit)].clone()
     let .Some(rechecked)=security_redact(redactor,clipped,home) else { return .None }
     if rechecked!=clipped { return .None }
