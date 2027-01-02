@@ -1,0 +1,103 @@
+namespace skillforge_report
+
+priv fn period(kind: u64,id: u64,source: u64,start: u64,end: u64) -> ReportPeriod {
+    ReportPeriod{kind:kind,id:id,source:source,start:start,end:end}
+}
+priv fn fraction(n: Option<u64>,d: Option<u64>) -> ReportFraction {
+    ReportFraction{numerator:n,denominator:d}
+}
+priv fn quality() -> ReportQuality {
+    ReportQuality{recurrence:fraction(.Some(1),.Some(8)),recorrection:fraction(.Some(0),.Some(4)),
+        top5:fraction(.None,.Some(5)),skill_success:fraction(.Some(0),.Some(0)),
+        rollback:fraction(.None,.None),duplicates:fraction(.Some(0),.None)}
+}
+priv fn no_quality() -> ReportQuality {
+    let f=fraction(.None,.None)
+    ReportQuality{recurrence:f.clone(),recorrection:f.clone(),top5:f.clone(),
+        skill_success:f.clone(),rollback:f.clone(),duplicates:f.clone()}
+}
+priv fn record(p: ReportPeriod) -> ReportRecord {
+    ReportRecord{period:p.clone(),processed:.None,failed:.None,conflicts:.None,
+        actual_uses:.None,views:.None,quality:quality(),tasks:.None}
+}
+priv fn fixture_case(mut out: str,name: str,value: str) {
+    out.push("\n=== $name ===\n")
+    out.push(value)
+}
+priv fn fixture_report() -> str {
+    let d=period(0,101,1,10,11)
+    let w=period(1,201,1,7,14)
+    let m=period(2,301,1,1,32)
+    let t9=ReportTaskUsage{task:9,injected_tokens:.None,calls:.Some(2)}
+    let t3=ReportTaskUsage{task:3,injected_tokens:.Some(0),calls:.Some(0)}
+    let usage: Vec<ReportTaskUsage>=[t9.clone(),t3.clone()]
+    let day=record(d.clone())
+    day.processed=.Some(8)
+    day.failed=.Some(0)
+    day.tasks=.Some(usage.clone())
+    let out="report-preview/1"
+    fixture_case(mut out,"daily",render_report([day.clone()],d.clone()))
+    fixture_case(mut out,"daily-repeat",render_report([day.clone()],d.clone()))
+    let unrelated=record(period(0,101,2,10,11))
+    unrelated.quality.recurrence=fraction(.Some(9),.Some(8))
+    let week=record(w.clone())
+    week.conflicts=.Some(2)
+    week.quality.recurrence=fraction(.Some(0),.Some(8))
+    let empty: Vec<ReportTaskUsage>=[]
+    week.tasks=.Some(empty)
+    let month=record(m.clone())
+    month.actual_uses=.Some(0)
+    month.views=.Some(12)
+    month.tasks=.Some(usage.clone())
+    fixture_case(mut out,"daily-filtered",render_report([week.clone(),unrelated,month.clone(),day.clone()],d.clone()))
+    let reversed_day=day.clone()
+    let reversed: Vec<ReportTaskUsage>=[t3.clone(),t9.clone()]
+    reversed_day.tasks=.Some(reversed)
+    fixture_case(mut out,"daily-reordered-tasks",render_report([reversed_day],d.clone()))
+    fixture_case(mut out,"weekly",render_report([day.clone(),week.clone(),month.clone()],w.clone()))
+    fixture_case(mut out,"monthly",render_report([month.clone(),day.clone(),week.clone()],m.clone()))
+    let more_views=month.clone()
+    more_views.views=.Some(24)
+    fixture_case(mut out,"monthly-more-views",render_report([more_views],m.clone()))
+    let missing_use=month.clone()
+    missing_use.actual_uses=.None
+    missing_use.views=.Some(0)
+    missing_use.tasks=.None
+    fixture_case(mut out,"monthly-unmeasured-use",render_report([missing_use],m.clone()))
+    let p=period(0,102,1,11,12)
+    let missing=record(p.clone())
+    missing.failed=.Some(0)
+    missing.quality=no_quality()
+    fixture_case(mut out,"daily-unmeasured",render_report([missing],p))
+    fixture_case(mut out,"duplicate-period",render_report([day.clone(),day.clone()],d.clone()))
+    let bounds=day.clone()
+    bounds.period.end=12
+    fixture_case(mut out,"conflicting-period",render_report([day.clone(),day.clone(),bounds.clone()],d.clone()))
+    fixture_case(mut out,"conflict-permuted",render_report([bounds,day.clone(),day.clone()],d.clone()))
+    fixture_case(mut out,"missing-period",render_report([day.clone(),week.clone()],m.clone()))
+    fixture_case(mut out,"invalid-period",render_report([day.clone()],period(0,101,1,11,10)))
+    fixture_case(mut out,"invalid-kind",render_report([day.clone()],period(3,101,1,10,11)))
+    let invalid=day.clone()
+    invalid.quality.recurrence=fraction(.Some(9),.Some(8))
+    fixture_case(mut out,"invalid-fraction",render_report([invalid],d.clone()))
+    let duplicated=day.clone()
+    duplicated.tasks=.Some([t3.clone(),t3.clone()])
+    fixture_case(mut out,"duplicate-task",render_report([duplicated],d.clone()))
+    let zero_id=day.clone()
+    zero_id.tasks=.Some([ReportTaskUsage{task:0,injected_tokens:.Some(0),calls:.Some(0)}])
+    fixture_case(mut out,"zero-task-id",render_report([zero_id],d.clone()))
+    let zero_den=day.clone()
+    zero_den.quality.recurrence=fraction(.Some(1),.Some(0))
+    fixture_case(mut out,"invalid-zero-denominator",render_report([zero_den],d.clone()))
+    out
+}
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.write_err_bytes("report preview takes no arguments\n")?
+            return 2
+        }
+        std.sys.Stdio.write_out(fixture_report())?
+        0
+    }
+}
