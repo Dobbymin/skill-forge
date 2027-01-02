@@ -1,0 +1,175 @@
+namespace skillforge_budget
+
+// Pure arithmetic over authored inputs. No clock, provider, storage or
+// configuration access and no authority to perform any operation.
+pub enum BudgetMode {
+    Normal,
+    Reduced,
+    Manual,
+    Stop,
+    Conservative,
+    Pending,
+}
+
+pub struct BudgetCaps {
+    pub analysis_day: i64,
+    pub cross_day: i64,
+    pub cleanup_week: i64,
+    pub retries_task: i64,
+}
+
+// These booleans restrict synthetic plan categories only. They are not
+// provider permissions, user consent, or dispatch decisions.
+pub struct BudgetKinds {
+    pub analysis: bool,
+    pub cross: bool,
+    pub cleanup: bool,
+    pub retries: bool,
+}
+
+pub struct BudgetLayer {
+    pub analysis_day: Option<i64>,
+    pub cross_day: Option<i64>,
+    pub cleanup_week: Option<i64>,
+    pub retries_task: Option<i64>,
+    pub analysis: Option<bool>,
+    pub cross: Option<bool>,
+    pub cleanup: Option<bool>,
+    pub retries: Option<bool>,
+}
+
+// None is unmeasured, not zero. Units match the explicit cap fields.
+pub struct BudgetCounts {
+    pub analysis_day: Option<i64>,
+    pub cross_day: Option<i64>,
+    pub cleanup_week: Option<i64>,
+    pub retries_task: Option<i64>,
+}
+
+pub struct BudgetLimits {
+    pub caps: BudgetCaps,
+    pub kinds: BudgetKinds,
+}
+
+pub struct BudgetPlan {
+    pub mode: BudgetMode,
+    pub limits: Option<BudgetLimits>,
+    // Numerical headroom is not callable capacity, particularly in Stop,
+    // Manual, Reduced or Conservative modes.
+    pub headroom: BudgetCounts,
+}
+
+pub fn budget_empty_layer() -> BudgetLayer {
+    BudgetLayer{analysis_day:.None,cross_day:.None,cleanup_week:.None,retries_task:.None,
+        analysis:.None,cross:.None,cleanup:.None,retries:.None}
+}
+pub fn budget_unmeasured_counts() -> BudgetCounts {
+    BudgetCounts{analysis_day:.None,cross_day:.None,cleanup_week:.None,retries_task:.None}
+}
+
+priv fn budget_valid_count(value: Option<i64>) -> bool {
+    let .Some(n)=value else { return true }
+    n>=0
+}
+priv fn budget_valid_caps(caps: BudgetCaps) -> bool {
+    caps.analysis_day>=0 && caps.cross_day>=0 && caps.cleanup_week>=0 && caps.retries_task>=0
+}
+priv fn budget_valid_layer(layer: BudgetLayer) -> bool {
+    budget_valid_count(layer.analysis_day) && budget_valid_count(layer.cross_day) &&
+        budget_valid_count(layer.cleanup_week) && budget_valid_count(layer.retries_task)
+}
+priv fn budget_valid_counts(used: BudgetCounts) -> bool {
+    budget_valid_count(used.analysis_day) && budget_valid_count(used.cross_day) &&
+        budget_valid_count(used.cleanup_week) && budget_valid_count(used.retries_task)
+}
+priv fn budget_min(a: i64, b: i64) -> i64 {
+    if a<b { a } else { b }
+}
+priv fn budget_cap_layer(parent: i64, child: Option<i64>) -> i64 {
+    let .Some(value)=child else { return parent }
+    budget_min(parent,value)
+}
+priv fn budget_kind_layer(parent: bool, child: Option<bool>) -> bool {
+    let .Some(value)=child else { return parent }
+    parent && value
+}
+priv fn budget_builtin() -> BudgetLimits {
+    BudgetLimits{
+        caps:BudgetCaps{analysis_day:10,cross_day:5,cleanup_week:1,retries_task:2},
+        kinds:BudgetKinds{analysis:true,cross:true,cleanup:true,retries:true},
+    }
+}
+priv fn budget_merge(parent: BudgetLimits, child: BudgetLayer) -> BudgetLimits {
+    BudgetLimits{
+        caps:BudgetCaps{
+            analysis_day:budget_cap_layer(parent.caps.analysis_day,child.analysis_day),
+            cross_day:budget_cap_layer(parent.caps.cross_day,child.cross_day),
+            cleanup_week:budget_cap_layer(parent.caps.cleanup_week,child.cleanup_week),
+            retries_task:budget_cap_layer(parent.caps.retries_task,child.retries_task),
+        },
+        kinds:BudgetKinds{
+            analysis:budget_kind_layer(parent.kinds.analysis,child.analysis),
+            cross:budget_kind_layer(parent.kinds.cross,child.cross),
+            cleanup:budget_kind_layer(parent.kinds.cleanup,child.cleanup),
+            retries:budget_kind_layer(parent.kinds.retries,child.retries),
+        },
+    }
+}
+priv fn budget_cap_min(a: BudgetCaps,b: BudgetCaps) -> BudgetCaps {
+    BudgetCaps{analysis_day:budget_min(a.analysis_day,b.analysis_day),
+        cross_day:budget_min(a.cross_day,b.cross_day),cleanup_week:budget_min(a.cleanup_week,b.cleanup_week),
+        retries_task:budget_min(a.retries_task,b.retries_task)}
+}
+priv fn budget_restricted(limits: BudgetLimits) -> BudgetLimits {
+    BudgetLimits{
+        caps:BudgetCaps{
+            analysis_day:if limits.kinds.analysis { limits.caps.analysis_day } else { 0 },
+            cross_day:if limits.kinds.cross { limits.caps.cross_day } else { 0 },
+            cleanup_week:if limits.kinds.cleanup { limits.caps.cleanup_week } else { 0 },
+            retries_task:if limits.kinds.retries { limits.caps.retries_task } else { 0 },
+        },
+        kinds:limits.kinds.clone(),
+    }
+}
+priv fn budget_remaining(cap: i64, used: Option<i64>) -> Option<i64> {
+    let .Some(n)=used else { return .None }
+    // Inputs have already been validated nonnegative. No overflow when an
+    // over-limit used count is very large.
+    if n>=cap { .Some(0) } else { .Some(cap-n) }
+}
+priv fn budget_pending() -> BudgetPlan {
+    BudgetPlan{mode:.Pending,limits:.None,headroom:budget_unmeasured_counts()}
+}
+
+// The complete optional conservative tuple is an authored planning input,
+// not an approval. No implicit conservative bound or reduction percentage.
+pub fn budget_plan(balance_percent: Option<i64>,used: BudgetCounts,
+        global_layer: BudgetLayer,project_layer: BudgetLayer,cli_layer: BudgetLayer,
+        unknown_bound: Option<BudgetCaps>) -> BudgetPlan {
+    if !budget_valid_counts(used) || !budget_valid_layer(global_layer) ||
+        !budget_valid_layer(project_layer) || !budget_valid_layer(cli_layer) {
+        return budget_pending()
+    }
+    if unknown_bound is .Some(bound) {
+        if !budget_valid_caps(bound) { return budget_pending() }
+    }
+    let limits=budget_merge(budget_merge(budget_merge(budget_builtin(),global_layer),project_layer),cli_layer)
+    let mode=if balance_percent is .Some(n) {
+        if n<0 || n>100 { return budget_pending() }
+        if n>=50 { BudgetMode.Normal }
+        else if n>=20 { BudgetMode.Reduced }
+        else if n>=10 { BudgetMode.Manual }
+        else { BudgetMode.Stop }
+    } else if unknown_bound is .Some(bound) {
+        limits.caps=budget_cap_min(limits.caps,bound)
+        BudgetMode.Conservative
+    } else { BudgetMode.Stop }
+    let effective=budget_restricted(limits)
+    let remaining=BudgetCounts{
+        analysis_day:budget_remaining(effective.caps.analysis_day,used.analysis_day),
+        cross_day:budget_remaining(effective.caps.cross_day,used.cross_day),
+        cleanup_week:budget_remaining(effective.caps.cleanup_week,used.cleanup_week),
+        retries_task:budget_remaining(effective.caps.retries_task,used.retries_task),
+    }
+    BudgetPlan{mode:mode,limits:.Some(effective),headroom:remaining}
+}
