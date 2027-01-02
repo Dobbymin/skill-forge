@@ -22,7 +22,7 @@ pub enum MemoryDecision {
 }
 
 priv fn m2_valid_vote(v: MemoryVote, kind: str) -> bool {
-    if v.prior || !v.known || v.project == "" || v.session == "" || v.event == "" { return false }
+    if !v.known || v.project == "" || v.session == "" || v.event == "" { return false }
     if v.origin == "wiki" { return kind == "decision" && v.category == "design_source" && v.verified }
     if v.origin != "user" { return false }
     v.category == "ordinary" || v.category == "standing" || v.category == "persistent" ||
@@ -30,20 +30,14 @@ priv fn m2_valid_vote(v: MemoryVote, kind: str) -> bool {
 }
 
 priv fn m2_independent(a: MemoryVote, b: MemoryVote) -> bool {
-    a.session != b.session && a.event != b.event
+    a.project != b.project || (a.session != b.session && a.event != b.event)
 }
 
 // The highest threshold is three. Search for a matching of distinct sessions
 // and incidents, not min(distinct sessions, distinct events), which can overcount.
 // More than 512 eligible edges is conservatively deferred for review.
-priv fn m2_votes(votes: Vec<MemoryVote>, kind: str) -> u64 {
-    let verified = kind == "principle" || kind == "procedure" || kind == "skill"
-    let edges: Vec<MemoryVote> = []
-    for v in votes {
-        if v.positive && m2_valid_vote(v,kind) && (!verified || v.verified) {
-            edges.push(v.clone())
-        }
-    }
+priv fn m2_votes(votes: Vec<MemoryVote>) -> u64 {
+    let edges = votes.clone()
     if edges.len() > 512 { return 0 }
     if edges.is_empty() { return 0 }
     let best = 1u64
@@ -59,27 +53,37 @@ priv fn m2_votes(votes: Vec<MemoryVote>, kind: str) -> u64 {
     best
 }
 
+priv fn m2_special(v: MemoryVote, kind: str) -> bool {
+    (kind == "principle" && v.origin == "user" && v.category == "standing") ||
+    (kind == "preference" && v.origin == "user" && v.category == "persistent") ||
+    (kind == "correction" && v.origin == "user" && v.category == "direct_correction") ||
+    (kind == "failure" && v.origin == "user" && v.category == "resolved_failure" && v.verified) ||
+    (kind == "decision" && ((v.origin == "user" && v.category == "confirmed_decision") ||
+                            (v.origin == "wiki" && v.category == "design_source" && v.verified)))
+}
+
+priv fn m2_qualified(v: MemoryVote, kind: str) -> bool {
+    if m2_special(v,kind) { return true }
+    if kind == "preference" { return true }
+    (kind == "principle" || kind == "procedure" || kind == "skill") && v.verified
+}
+
 pub fn memory_activation(kind: str, number: u64, global: bool, approved: bool, votes: Vec<MemoryVote>) -> MemoryDecision {
     if number == 0 || votes.len() > 512 { return .Pending }
+    // A previous positive vote cannot be counted again. It must not suppress a
+    // fresh objection or unresolved identity in the same session or incident.
     for v in votes {
-        if !v.prior && !v.known && v.origin != "model" && v.category != "rejected" { return .Pending }
-        if !v.prior && m2_valid_vote(v,kind) && !v.positive { return .Pending }
+        if !v.known && v.origin != "model" && v.category != "rejected" { return .Pending }
+        if m2_valid_vote(v,kind) && !v.positive { return .Pending }
     }
     let special = false
     let eligible: Vec<MemoryVote> = []
     for v in votes {
-        if !m2_valid_vote(v,kind) || !v.positive || (global && !v.generalized) { continue }
+        if v.prior || !m2_valid_vote(v,kind) || !v.positive || (global && !v.generalized) || !m2_qualified(v,kind) { continue }
         eligible.push(v.clone())
-        if (kind == "principle" && v.origin == "user" && v.category == "standing") ||
-           (kind == "preference" && v.origin == "user" && v.category == "persistent") ||
-           (kind == "correction" && v.origin == "user" && v.category == "direct_correction") ||
-           (kind == "failure" && v.origin == "user" && v.category == "resolved_failure" && v.verified) ||
-           (kind == "decision" && ((v.origin == "user" && v.category == "confirmed_decision") ||
-                                   (v.origin == "wiki" && v.category == "design_source" && v.verified))) {
-            special = true
-        }
+        if m2_special(v,kind) { special = true }
     }
-    let count = m2_votes(eligible,kind)
+    let count = m2_votes(eligible)
     let meets = special || (kind == "principle" && count >= 3) ||
         (kind == "preference" && count >= 2) ||
         (kind == "procedure" && count >= 2) ||
@@ -126,21 +130,22 @@ pub fn memory_evaluate(mut db: bsqlite.Database, project: str, runtime: str, ite
         fail bsqlite.Error.Usage
     }
     if m2_text(info,0,5)? != "pass" { return .Pending }
-    let prior = db.query_params("SELECT e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN version v ON v.item_id=s.item_id AND v.number=s.number WHERE s.item_id=? AND s.number<? AND v.verdict='pass' AND s.polarity='for'", params.view_of())?
+    let prior = db.query_params("SELECT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN version v ON v.item_id=s.item_id AND v.number=s.number WHERE s.item_id=? AND s.number<? AND v.verdict='pass' AND s.polarity='for'", params.view_of())?
     let rows = db.query_params("SELECT e.project_id,e.session_id,e.event_id,s.polarity,f.origin,f.category,f.verified,f.identity_known,f.generalized FROM support s JOIN evidence e ON e.id=s.evidence_id LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id WHERE s.item_id=? AND s.number=?", params.view_of())?
     if rows.len() > 512 { return .Pending }
     let votes: Vec<MemoryVote> = []
     for i in 0..rows.len() {
         let .Some(origin) = rows.cell(i,4) else { fail bsqlite.Error.Corrupt }
         if origin.is_null() { return .Pending }
+        let source_project = m2_text(rows,i,0)?
         let session = m2_text(rows,i,1)?
         let event = m2_text(rows,i,2)?
         let seen = false
         for j in 0..prior.len() {
-            if m2_text(prior,j,0)? == session || m2_text(prior,j,1)? == event { seen = true }
+            if m2_text(prior,j,0)? == source_project && (m2_text(prior,j,1)? == session || m2_text(prior,j,2)? == event) { seen = true }
         }
         votes.push(MemoryVote {
-            project: m2_text(rows,i,0)?,
+            project: source_project.clone(),
             session: session.clone(),
             event: event.clone(),
             origin: m2_text(rows,i,4)?,

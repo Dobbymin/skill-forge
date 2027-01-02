@@ -99,6 +99,19 @@ def check_activation(path, run):
         case("patch-three", "skill", [fact("a"), fact("a4"), fact("a5")], "eligible", number=2)
         case("patch-old", "skill", [fact("a3"), fact("a4"), fact("a5")], "candidate",
              number=2, prior=[fact("a")])
+        case("patch-prior-negative", "skill", [fact("a4"), fact("a5"), fact("a8"), fact("a3", polarity="against")], "pending",
+             number=2, prior=[fact("a")])
+        case("patch-prior-unknown", "skill", [fact("a4"), fact("a5"), fact("a8"), fact("a3", known=0)], "pending",
+             number=2, prior=[fact("a")])
+        case("global-unverified-project", "procedure", [fact("a"), fact("a4"), fact("b", verified=0)], "candidate",
+             scope="global", approved=1)
+        case("global-verified-project", "procedure", [fact("a"), fact("a4"), fact("b")], "eligible",
+             scope="global", approved=1)
+        case("global-correction-irrelevant", "correction", [fact("a", category="direct_correction"), fact("b")], "candidate", scope="global", approved=1)
+        case("global-correction-direct", "correction", [fact("a", category="direct_correction"), fact("b", category="direct_correction")], "eligible", scope="global", approved=1)
+        case("global-failure-unverified", "failure", [fact("a", category="resolved_failure"), fact("b", category="resolved_failure", verified=0)], "candidate", scope="global", approved=1)
+        case("global-decision-irrelevant", "decision", [fact("a", category="confirmed_decision"), fact("b")], "candidate", scope="global", approved=1)
+        case("global-standing", "principle", [fact("a", category="standing", verified=0), fact("b")], "eligible", scope="global", approved=1)
         case("identity-unknown", "preference", [fact("a"), fact("a4", known=0)], "pending")
         case("negative", "preference", [fact("a"), fact("a4"), fact("a5", polarity="against")], "pending")
         case("rejected", "preference", [fact("a"), fact("a4", category="rejected")], "candidate")
