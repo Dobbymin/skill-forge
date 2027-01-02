@@ -81,7 +81,7 @@ pub fn memory_advance_offset(mut db: bsqlite.Database, project: str, runtime: st
 pub fn memory_evidence(mut db: bsqlite.Database, project: str, runtime: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
     if !memory_runtime(runtime) || !memory_project_exists(mut db, project)? { fail bsqlite.Error.Usage }
     let args: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(runtime)]
-    db.query_params("SELECT e.id,e.summary FROM evidence e JOIN session s ON s.id=e.session_id AND s.project_id=e.project_id WHERE e.project_id=? AND s.runtime=? ORDER BY e.id", args.view_of())?
+    db.query_params("SELECT e.id,e.summary FROM evidence e JOIN session s ON s.id=e.session_id AND s.project_id=e.project_id LEFT JOIN evidence_archive a ON a.evidence_id=e.id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id WHERE e.project_id=? AND s.runtime=? AND a.evidence_id IS NULL AND x.evidence_id IS NULL ORDER BY e.id", args.view_of())?
 }
 
 pub fn memory_visible(mut db: bsqlite.Database, project: str, runtime: str, allow_global: bool) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {

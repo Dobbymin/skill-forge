@@ -116,27 +116,23 @@ priv fn m2_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool fails { bsqlit
     n == 1
 }
 
-// This evaluates only the selected version and returns a decision, never
-// mutating state or granting Global approval. Earlier passed-version votes are
-// conservatively excluded until the activation history is wired in M2-03/M7.
-pub fn memory_evaluate(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64) -> MemoryDecision needs { std.sys.Fs } fails { bsqlite.Error } {
-    if number <= 0 || !memory_runtime(runtime) || !memory_project_exists(mut db, project)? { fail bsqlite.Error.Usage }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item), bsqlite.OwnedVal.Int(number)]
-    let info = db.query_params("SELECT i.kind,i.scope,coalesce(i.project_id,''),i.runtime,i.global_approved,v.verdict FROM item i JOIN version v ON v.item_id=i.id WHERE i.id=? AND v.number=?", params.view_of())?
-    if info.len() != 1 { fail bsqlite.Error.NotFound }
-    let global = m2_text(info,0,1)? == "global"
-    let expected_runtime = m2_text(info,0,3)?
-    if (!global && m2_text(info,0,2)? != project) || (expected_runtime != "shared" && expected_runtime != runtime) {
-        fail bsqlite.Error.Usage
+priv fn memory_collect_votes(mut db: bsqlite.Database, item: str, number: i64) -> Option<Vec<MemoryVote>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number)]
+    let history: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item)]
+    // Managed items have exact activation history. Legacy isolated fixture
+    // versions without any such history retain the conservative M2 rule.
+    let managed = !db.query_params("SELECT seq FROM state_history WHERE item_id=? LIMIT 1",history.view_of())?.is_empty()
+    let prior = if managed {
+        db.query_params("SELECT DISTINCT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN state_history h ON h.item_id=s.item_id AND h.version=s.number WHERE s.item_id=? AND s.number<? AND h.to_state='active' AND s.polarity='for'", params.view_of())?
+    } else {
+        db.query_params("SELECT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN version v ON v.item_id=s.item_id AND v.number=s.number WHERE s.item_id=? AND s.number<? AND v.verdict='pass' AND s.polarity='for'", params.view_of())?
     }
-    if m2_text(info,0,5)? != "pass" { return .Pending }
-    let prior = db.query_params("SELECT e.project_id,e.session_id,e.event_id FROM support s JOIN evidence e ON e.id=s.evidence_id JOIN version v ON v.item_id=s.item_id AND v.number=s.number WHERE s.item_id=? AND s.number<? AND v.verdict='pass' AND s.polarity='for'", params.view_of())?
-    let rows = db.query_params("SELECT e.project_id,e.session_id,e.event_id,s.polarity,f.origin,f.category,f.verified,f.identity_known,f.generalized FROM support s JOIN evidence e ON e.id=s.evidence_id LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id WHERE s.item_id=? AND s.number=?", params.view_of())?
-    if rows.len() > 512 { return .Pending }
+    let rows = db.query_params("SELECT e.project_id,e.session_id,e.event_id,s.polarity,f.origin,f.category,f.verified,f.identity_known,f.generalized FROM support s JOIN evidence e ON e.id=s.evidence_id LEFT JOIN support_fact f ON f.item_id=s.item_id AND f.number=s.number AND f.evidence_id=s.evidence_id LEFT JOIN evidence_invalid x ON x.evidence_id=e.id WHERE s.item_id=? AND s.number=? AND x.evidence_id IS NULL", params.view_of())?
+    if rows.len() > 512 { return .None }
     let votes: Vec<MemoryVote> = []
     for i in 0..rows.len() {
         let .Some(origin) = rows.cell(i,4) else { fail bsqlite.Error.Corrupt }
-        if origin.is_null() { return .Pending }
+        if origin.is_null() { return .None }
         let source_project = m2_text(rows,i,0)?
         let session = m2_text(rows,i,1)?
         let event = m2_text(rows,i,2)?
@@ -157,13 +153,31 @@ pub fn memory_evaluate(mut db: bsqlite.Database, project: str, runtime: str, ite
             prior: seen,
         })
     }
+    .Some(votes)
+}
+
+// This evaluates only the selected version and returns a decision, never
+// mutating state or granting Global approval. Managed earlier activated-version
+// votes are excluded; legacy isolated rows without history are conservative.
+pub fn memory_evaluate(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64) -> MemoryDecision needs { std.sys.Fs } fails { bsqlite.Error } {
+    if number <= 0 || !memory_runtime(runtime) || !memory_project_exists(mut db, project)? { fail bsqlite.Error.Usage }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item), bsqlite.OwnedVal.Int(number)]
+    let info = db.query_params("SELECT i.kind,i.scope,coalesce(i.project_id,''),i.runtime,i.global_approved,v.verdict FROM item i JOIN version v ON v.item_id=i.id WHERE i.id=? AND v.number=?", params.view_of())?
+    if info.len() != 1 { fail bsqlite.Error.NotFound }
+    let global = m2_text(info,0,1)? == "global"
+    let expected_runtime = m2_text(info,0,3)?
+    if (!global && m2_text(info,0,2)? != project) || (expected_runtime != "shared" && expected_runtime != runtime) {
+        fail bsqlite.Error.Usage
+    }
+    if m2_text(info,0,5)? != "pass" { return .Pending }
+    let .Some(votes) = memory_collect_votes(mut db,item,number)? else { return .Pending }
     memory_activation(m2_text(info,0,0)?,number.to_u64(),global,m2_bool(info,0,4)?,votes)
 }
 
 // Both reflect and ruminate must submit the same authenticated factual record.
 // A replay is a no-op; a conflicting repeat never replaces an existing vote.
-pub fn memory_record_fact(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64, evidence: str, origin: str, category: str, positive: bool, verified: bool, known: bool, generalized: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if number <= 0 || !memory_runtime(runtime) { fail bsqlite.Error.Usage }
+pub fn memory_record_fact(mut db: bsqlite.Database, project: str, runtime: str, item: str, number: i64, evidence: str, origin: str, category: str, positive: bool, verified: bool, known: bool, generalized: bool, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if number <= 0 || day < 0 || !memory_runtime(runtime) { fail bsqlite.Error.Usage }
     let polarity = if positive { "for" } else { "against" }
     db.transaction_immediate() { mut connection =>
         let scope: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item), bsqlite.OwnedVal.text(evidence), bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(runtime)]
@@ -191,6 +205,10 @@ pub fn memory_record_fact(mut db: bsqlite.Database, project: str, runtime: str, 
             bsqlite.OwnedVal.bool(known), bsqlite.OwnedVal.bool(generalized),
         ]
         let _ = connection.exec_params("INSERT INTO support_fact VALUES(?,?,?,?,?,?,?,?)", values.view_of())?
+        let current: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(item),bsqlite.OwnedVal.Int(number)]
+        if !connection.query_params("SELECT id FROM item WHERE id=? AND state='active' AND current_version=?",current.view_of())?.is_empty() {
+            let _ = memory_reconsider_inside(mut connection,project,runtime,item,day)?
+        }
         true
     }?
 }
