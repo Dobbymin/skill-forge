@@ -1,0 +1,103 @@
+namespace skillforge_wiki
+
+// These records contain supplied synthetic metadata, never filesystem paths
+// or permissions. The planner neither reads a source nor commits a change.
+pub struct WikiPrior {
+    pub present: bool,
+    pub stamp: i64,
+    pub size: i64,
+    pub digest: str,
+    pub last_good: i64,
+}
+pub struct WikiObservation {
+    pub scan: str,
+    pub eligibility: str,
+    pub presence: str,
+    pub stamp: i64,
+    pub size: i64,
+    pub digest: str,
+    pub audit_due: bool,
+    pub tick: i64,
+    pub dependents: Vec<str>,
+}
+pub struct WikiPlan {
+    pub status: str,
+    pub last_good: i64,
+    pub seen_candidate: i64,
+    pub metadata_refresh: bool,
+    pub dependents: Vec<str>,
+}
+
+priv fn wiki_digest_ok(value: str) -> bool {
+    if value.len()!=64 { return false }
+    let rest=value.clone()
+    for digit in ["0","1","2","3","4","5","6","7","8","9","a","b","c","d","e","f"] {
+        rest=std.text.replace(rest,digit,"")
+    }
+    rest==""
+}
+priv fn wiki_prior_ok(prior: WikiPrior) -> bool {
+    if !prior.present {
+        return prior.stamp== -1 && prior.size== -1 && prior.digest=="" && prior.last_good== -1
+    }
+    prior.stamp>=0 && prior.size>=0 && wiki_digest_ok(prior.digest) && prior.last_good>=0
+}
+priv fn wiki_result(status: str, last: i64, seen: i64, refresh: bool, deps: Vec<str>) -> WikiPlan {
+    WikiPlan{status:status.clone(),last_good:last,seen_candidate:seen,metadata_refresh:refresh,dependents:deps.clone()}
+}
+priv fn wiki_idle(status: str, last: i64) -> WikiPlan {
+    wiki_result(status,last,-1,false,[])
+}
+priv fn wiki_dependents(ids: Vec<str>) -> Option<Vec<str>> {
+    if ids.len()>128 { return .None }
+    let ordered=ids.clone()
+    ordered.sort()
+    let out: Vec<str>=[]
+    let previous=""
+    for id in ordered {
+        if id=="" || id.len()>64 || id.len()!=std.text.char_count(id) { return .None }
+        for i in 0..id.len() {
+            let c=id[i..i+1]
+            if (c<"0" || c>"9") && (c<"A" || c>"Z") && (c<"a" || c>"z") && c!="-" && c!="_" { return .None }
+        }
+        if id==previous { continue }
+        out.push(id.clone())
+        previous=id.clone()
+    }
+    .Some(move out)
+}
+
+// Eligibility is a fixture label only. A host must separately authenticate
+// actual paths, links and permissions. Every output is a plan, never a commit.
+pub fn wiki_plan(prior: WikiPrior, obs: WikiObservation) -> WikiPlan {
+    let last=if prior.present && prior.last_good>=0 { prior.last_good } else { -1i64 }
+    // An explicitly excluded source is never selected, even on partial scans.
+    if obs.eligibility=="revoked" || obs.eligibility=="excluded" { return wiki_idle("excluded",last) }
+    if obs.eligibility!="allowed" || !wiki_prior_ok(prior) || obs.tick<0 || obs.tick<last { return wiki_idle("pending",last) }
+    if (obs.scan!="complete" && obs.scan!="incomplete") ||
+       (obs.presence!="present" && obs.presence!="missing" && obs.presence!="unknown") {
+        return wiki_idle("pending",last)
+    }
+    if obs.scan=="incomplete" || obs.presence=="unknown" {
+        return wiki_idle(if prior.present { "stale_manual" } else { "pending" },last)
+    }
+    // A confirmed missing source does not advance its last seen/last good
+    // time; only a subsequent approved index operation could remove it.
+    if obs.presence=="missing" {
+        if obs.stamp!= -1 || obs.size!= -1 || obs.digest!="" { return wiki_idle("pending",last) }
+        if !prior.present { return wiki_idle("unchanged",last) }
+        let .Some(deps)=wiki_dependents(obs.dependents) else { return wiki_idle("pending",last) }
+        return wiki_result("missing_proposal",last,-1,false,deps)
+    }
+    if obs.stamp<0 || obs.size<0 || (obs.digest!="" && !wiki_digest_ok(obs.digest)) { return wiki_idle("pending",last) }
+    let changed=!prior.present || obs.stamp!=prior.stamp || obs.size!=prior.size
+    if obs.digest=="" {
+        if changed || obs.audit_due { return wiki_idle("hash_needed",last) }
+        return wiki_result("unchanged",last,obs.tick,false,[])
+    }
+    if prior.present && obs.digest==prior.digest {
+        return wiki_result("unchanged",last,obs.tick,changed,[])
+    }
+    let .Some(deps)=wiki_dependents(obs.dependents) else { return wiki_idle("pending",last) }
+    wiki_result("update_proposal",last,obs.tick,false,deps)
+}
