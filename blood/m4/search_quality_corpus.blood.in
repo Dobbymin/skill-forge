@@ -1,0 +1,60 @@
+namespace skillforge_quality
+
+pub struct QualityDoc {
+    pub source_key: str,
+    pub version: i64,
+    pub priority: i64,
+    pub verified_stamp: i64,
+    pub title: str,
+    pub tags: str,
+    pub text: str,
+    pub path: str,
+}
+pub struct QualityQuery {
+    pub id: str,
+    pub text: str,
+}
+
+// Authored synthetic rows only; the quality comparison handles duplicate IDs.
+pub fn quality_docs() -> Vec<QualityDoc> {
+    [QualityDoc{source_key:"d01",version:2,priority:1,verified_stamp:100,title:"배포 전 검사",tags:"운영 품질",text:"배포 전 생성 파일 검사",path:"guides/deploy-check.md"},
+     QualityDoc{source_key:"d01",version:2,priority:1,verified_stamp:100,title:"배포 전 검사",tags:"운영 품질",text:"배포 전 생성 파일 검사",path:"guides/deploy-check.md"},
+     QualityDoc{source_key:"d02",version:1,priority:0,verified_stamp:110,title:"배포할 때 알림",tags:"알림",text:"배포할 때 화면 알림을 확인",path:"guides/deploy-notify.md"},
+     QualityDoc{source_key:"d03",version:1,priority:0,verified_stamp:90,title:"생성파일 정리",tags:"정리",text:"생성파일을 정리한다",path:"guides/artifacts.md"},
+     QualityDoc{source_key:"d04",version:1,priority:0,verified_stamp:95,title:"Git 작업 상태",tags:"git 명령",text:"git status 로 작업 트리 상태를 확인",path:"guides/git-status.md"},
+     QualityDoc{source_key:"d05",version:1,priority:0,verified_stamp:105,title:"배포 후 확인",tags:"운영",text:"배포 후 로그 확인",path:"guides/deploy-after.md"},
+     QualityDoc{source_key:"d06",version:1,priority:0,verified_stamp:87,title:"빌드 로그",tags:"생성 파일",text:"빌드 결과와 생성 파일 목록",path:"guides/build-log.md"},
+     QualityDoc{source_key:"d07",version:1,priority:0,verified_stamp:80,title:"패키지 상태",tags:"의존성",text:"git status 와 패키지 변경을 표시",path:"guides/package-status.md"},
+     QualityDoc{source_key:"d08",version:1,priority:0,verified_stamp:120,title:"배포 일정",tags:"일정",text:"배포 일정을 팀에 공유",path:"guides/deploy-schedule.md"},
+     QualityDoc{source_key:"d09",version:1,priority:1,verified_stamp:80,title:"배포 롤백",tags:"복구",text:"배포 실패 뒤 복원 절차",path:"guides/rollback.md"},
+     QualityDoc{source_key:"d10",version:1,priority:0,verified_stamp:75,title:"인증 점검",tags:"인증",text:"접근 권한과 인증 상태 확인",path:"guides/auth.md"},
+     QualityDoc{source_key:"d11",version:1,priority:0,verified_stamp:65,title:"운영 문서",tags:"배포",text:"운영 문서의 목차 확인",path:"guides/ops.md"}]
+}
+pub fn quality_queries() -> Vec<QualityQuery> {
+    [QualityQuery{id:"q1",text:"배포"},QualityQuery{id:"q2",text:"배포할 때"},
+     QualityQuery{id:"q3",text:"생성파일"},QualityQuery{id:"q4",text:"생성 파일"},
+     QualityQuery{id:"q5",text:"git status"}]
+}
+pub fn quality_paths() -> Vec<QualityQuery> {
+    [QualityQuery{id:"p1",text:"guides/deploy-check.md"},QualityQuery{id:"p2",text:"guides/Deploy-check.md"}]
+}
+pub fn quality_key(doc: QualityDoc) -> str {
+    "${doc.source_key}@${doc.version}"
+}
+
+// A fixed ASCII-space experiment, not Korean morphology/general normalization.
+pub fn quality_aliases(raw: str) -> str {
+    let out=raw.clone()
+    let parts=std.text.split(raw," ")
+    if parts.len()<2 { return out }
+    for i in 1..parts.len() {
+        let a=parts[i-1].clone()
+        let b=parts[i].clone()
+        if a=="" || b=="" { continue }
+        out.push(" ${a}${b}")
+    }
+    out
+}
+pub fn quality_compact(raw: str) -> str {
+    std.text.replace(raw," ","")
+}
