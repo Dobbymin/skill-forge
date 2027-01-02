@@ -39,6 +39,49 @@ priv fn reflect_store_shape(c: ReflectCandidate) -> bool {
         reflect_input_uuid(c.resolution_ref) && c.resolution_ref!=c.source_ref
 }
 
+priv fn reflect_store_same(rows: bsqlite.RowSet, i: u64, c: ReflectCandidate) -> bool fails { bsqlite.Error } {
+    m2_text(rows,i,0)?==c.category && m2_text(rows,i,1)?==c.kind &&
+    m2_text(rows,i,2)?==c.actor && m2_text(rows,i,3)?==c.duration && m2_text(rows,i,4)?==c.target &&
+    m2_text(rows,i,5)?==c.resolution_ref && m2_bool(rows,i,6)?==c.known &&
+    m2_bool(rows,i,7)?==c.verified && m2_text(rows,i,8)?==c.action_code
+}
+priv fn reflect_store_confirmation(hints: Vec<ReflectConfirmation>, id: str, parent: str) -> bool {
+    let count=0u64
+    for hint in hints {
+        if hint.id!=id { continue }
+        if hint.parent!=parent { return false }
+        count=count+1
+    }
+    count==1
+}
+priv fn reflect_store_reconcile(mut db: bsqlite.Database, project: str, session: str,
+        observed: Vec<str>, errors: Vec<str>, confirmations: Vec<ReflectConfirmation>,
+        candidates: Vec<ReflectCandidate>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(session)]
+    let old=db.query_params("SELECT c.category,c.kind,c.actor,c.duration,c.target,c.resolution_ref,c.known,c.verified,c.action_code,c.source_ref FROM evidence e JOIN reflect_candidate c ON c.evidence_id=e.id WHERE e.project_id=?1 AND e.session_id=?2 LIMIT 4097",scope.view_of())?
+    if old.len()>4096 { return false }
+    for i in 0..old.len() {
+        let source=m2_text(old,i,9)?
+        let source_present=sj_seen(observed,source)
+        let resolution=m2_text(old,i,5)?
+        let resolved=m2_text(old,i,0)?=="resolved_failure"
+        let resolution_present=resolved && sj_seen(observed,resolution)
+        if resolved {
+            if source_present && !sj_seen(errors,source) { fail bsqlite.Error.Constraint }
+            if resolution_present && !reflect_store_confirmation(confirmations,resolution,source) { fail bsqlite.Error.Constraint }
+            if !source_present || !resolution_present { continue }
+        } else if !source_present { continue }
+        let matches=0u64
+        for candidate in candidates {
+            if candidate.source_ref!=source { continue }
+            if !reflect_store_same(old,i,candidate)? { fail bsqlite.Error.Constraint }
+            matches=matches+1
+        }
+        if matches!=1 { fail bsqlite.Error.Constraint }
+    }
+    true
+}
+
 // Already inside the authorized caller's immediate transaction. Any conflict
 // must escape that transaction, including a conflict after an earlier insert.
 priv fn reflect_store_receipt(mut db: bsqlite.Database, evidence: str, c: ReflectCandidate)
@@ -46,10 +89,7 @@ priv fn reflect_store_receipt(mut db: bsqlite.Database, evidence: str, c: Reflec
     let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(c.source_ref)]
     let old=db.query_params("SELECT category,kind,actor,duration,target,resolution_ref,known,verified,action_code FROM reflect_candidate WHERE evidence_id=? AND source_ref=?",key.view_of())?
     if !old.is_empty() {
-        if old.len()!=1 || m2_text(old,0,0)?!=c.category || m2_text(old,0,1)?!=c.kind ||
-           m2_text(old,0,2)?!=c.actor || m2_text(old,0,3)?!=c.duration || m2_text(old,0,4)?!=c.target ||
-           m2_text(old,0,5)?!=c.resolution_ref || m2_bool(old,0,6)?!=c.known ||
-           m2_bool(old,0,7)?!=c.verified || m2_text(old,0,8)?!=c.action_code { fail bsqlite.Error.Constraint }
+        if old.len()!=1 || !reflect_store_same(old,0,c)? { fail bsqlite.Error.Constraint }
         return false
     }
     let row: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(evidence),bsqlite.OwnedVal.text(c.source_ref),
@@ -65,18 +105,29 @@ priv fn reflect_store_receipt(mut db: bsqlite.Database, evidence: str, c: Reflec
 // This private inner boundary cannot acquire permissions, advance an offset,
 // write support, create a memory item, or activate a version.
 priv fn reflect_store_inside(mut db: bsqlite.Database, project: str, runtime: str, source: str,
-        task: str, incident: str, now: i64, candidates: Vec<ReflectCandidate>)
+        task: str, incident: str, now: i64, observed: Vec<str>, errors: Vec<str>,
+        confirmations: Vec<ReflectConfirmation>, candidates: Vec<ReflectCandidate>)
         -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     if now<0 || runtime!="claude_code" || !reflect_input_uuid(project) || !reflect_input_uuid(source) ||
        !graph_hex64(task) || !graph_hex64(incident) { return "denied" }
-    if candidates.len()>512 { return "pending" }
-    for c in candidates { if !reflect_store_shape(c) { return "denied" } }
+    if observed.len()>1024 || errors.len()>512 || confirmations.len()>512 || candidates.len()>512 { return "pending" }
+    for id in observed { if !reflect_input_uuid(id) { return "denied" } }
+    for id in errors { if !sj_seen(observed,id) { return "denied" } }
+    for hint in confirmations {
+        if !sj_seen(observed,hint.id) || !reflect_input_uuid(hint.parent) || hint.id==hint.parent { return "denied" }
+    }
+    for c in candidates {
+        if !reflect_store_shape(c) || !sj_seen(observed,c.source_ref) { return "denied" }
+        if c.category=="resolved_failure" && (!sj_seen(errors,c.source_ref) || !sj_seen(observed,c.resolution_ref) ||
+            !reflect_store_confirmation(confirmations,c.resolution_ref,c.source_ref)) { return "denied" }
+    }
     let who: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(runtime),
         bsqlite.OwnedVal.text(source),bsqlite.OwnedVal.Int(now)]
     let owner=db.query_params("SELECT s.id FROM session s JOIN project p ON p.id=s.project_id WHERE s.project_id=?1 AND s.runtime=?2 AND s.source_id=?3 AND p.registered_at<=?4",who.view_of())?
     if owner.len()!=1 { return "denied" }
     let session=m2_text(owner,0,0)?
     if !reflect_store_handle(session) { return "denied" }
+    if !reflect_store_reconcile(mut db,project,session,observed,errors,confirmations,candidates)? { return "pending" }
     if candidates.is_empty() { return "pending" }
 
     let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.text(task),bsqlite.OwnedVal.text(incident)]

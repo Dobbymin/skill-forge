@@ -196,10 +196,10 @@ def check(root, path, run):
         args = ("reflect", project, runtime, source, context, task, incident,
                 now, str(root if home is None else home))
         if want is None:
-            run(*args, input=payload, okay=False)   # harness requires empty stdout on rejection
+            run(*args, input=payload, okay=False, code=1)   # harness requires empty stdout on rejection
         else:
             got = run(*args, input=payload)
-            assert got == want, (label, want, got)
+            assert got == want, (label, want)
         after = db_state(path) if no_write else sql_state(path)
         assert before == after, label + ": changed forbidden state"
         assert tuple(stamp(p) for p in tracked) == files_before, label + ": modified original file"
@@ -223,6 +223,7 @@ def check(root, path, run):
         try:
             assert proc.wait(timeout=10) == 0
             assert proc.stdout.read() == b"pending"
+            assert proc.stderr.read() == b""
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -282,6 +283,30 @@ def check(root, path, run):
         payload = stream(neutral, *extra)
         m2_ready(label, payload)
         call(label, payload, "pending")
+
+    # A balanced quote is non-authoritative, but independent direct text outside
+    # that quote remains eligible. A quote spanning multiple records is ambiguous
+    # and must reject the entire snapshot, including the otherwise valid prefix.
+    wrappers = (("<pasted_content>", "</pasted_content>"),
+                ("<system-reminder>", "</system-reminder>"),
+                ("```", "```"), ("~~~", "~~~"))
+    balanced = []
+    for i, (opening, closing) in enumerate(wrappers):
+        item = row(700+i, opening + "\n" + DIRECT + "\n" + closing)
+        balanced.append(item)
+        payload = stream(neutral, item)
+        m2_ready("M2 authorizes balanced quote scope", payload)
+        call("balanced standalone quote", payload, "pending")
+        payload = stream(neutral, row(720, PREDEPLOY), row(730, opening),
+                         row(731, DIRECT), row(732, closing))
+        m2_ready("M2 authorizes spanning quote scope", payload)
+        call("record-spanning marked quote", payload, "denied")
+    quote_incident = digest("m3-balanced-quote-control")
+    payload = stream(neutral, *balanced, row(704, DIRECT))
+    m2_ready("independent direct text after balanced quotes", payload)
+    call("balanced quote does not swallow independent correction", payload,
+         "recorded", incident=quote_incident)
+    assert receipts(path, incident=quote_incident) == [correction(704)]
 
     wrong_role = row(22, DIRECT)
     wrong_role["message"]["role"] = "assistant"
@@ -376,6 +401,35 @@ def check(root, path, run):
     call("same real source ref cannot seed another incident", ordinary, None, incident=digest("rebind"))
     assert receipts(path) == [correction(2), correction(5, action="verify_generated_before_deploy")]
 
+    # A previously learned native UUID may be absent from a real partial replay,
+    # but explicitly changing it to a non-authoritative turn must never bypass
+    # the immutable receipt comparison, including the no-new-cue path.
+    for label, changed in (
+            ("prior direct is now neutral", row(2, NEUTRAL)),
+            ("prior direct is now quoted", row(2, "> " + DIRECT)),
+            ("prior direct is now assistant", row(2, DIRECT, kind="assistant")),
+            ("prior direct is now metadata", row(2, DIRECT, isMeta=True)),
+            ("prior direct is now sidechain", row(2, DIRECT, isSidechain=True)),
+            ("prior direct is now ignored system record", row(2, NEUTRAL, kind="system"))):
+        payload = stream(neutral, changed)
+        m2_ready(label, payload)
+        call(label, payload, None)
+        payload = stream(neutral, row(6, PREDEPLOY), changed)
+        m2_ready(label + " mixed batch", payload)
+        call(label + " rolls back new cue", payload, None)
+    assert receipts(path) == [correction(2), correction(5, action="verify_generated_before_deploy")]
+    call("truly omitted original refs", stream(neutral), "pending")
+    call("earlier receipt outside partial window", stream(neutral, row(5, PREDEPLOY)), "existing")
+    foreign_meta = row(2, DIRECT, source=RESUME, isMeta=True)
+    m2_ready("foreign metadata cannot substitute for nominated UUID", stream(neutral, foreign_meta))
+    call("foreign metadata UUID is not current observed ref", stream(neutral, foreign_meta), "pending")
+    call("absent history permits new correction", stream(neutral, row(7, PREDEPLOY)), "recorded")
+    call("foreign metadata does not conflict with independent correction",
+         stream(neutral, foreign_meta, row(8, PREDEPLOY)), "recorded")
+    assert receipts(path) == [correction(2), correction(5, action="verify_generated_before_deploy"),
+                             correction(7, action="verify_generated_before_deploy"),
+                             correction(8, action="verify_generated_before_deploy")]
+
     # A single safe action vocabulary is shared by the parser and SQLite. Check every
     # directed pair without allowing arbitrary source operands to become dynamic columns/data.
     pairs_incident = digest("m3-all-directional-pairs")
@@ -405,6 +459,12 @@ def check(root, path, run):
     error = row(42, result(True, content=CANARY + " " + CONFIRMED), human=False, parent=41)
     confirmation = row(43, CONFIRMED, parent=42)
     bare_use = row(41, tool_use, kind="assistant", parent=1)
+    for label, bad_parent in (("tool result parent unrelated despite matching token", 1),
+                              ("tool result parent missing despite matching token", None)):
+        unrelated_error = row(42, result(True), human=False, parent=bad_parent)
+        payload = stream(neutral, bare_use, unrelated_error, confirmation)
+        m2_ready(label, payload)
+        call(label, payload, "denied", incident=failure_incident)
     for label, batch in [
         ("error without any human report", [neutral, bare_use, error]),
         ("assistant claims fix", [neutral, bare_use, error, row(44, [
@@ -430,6 +490,36 @@ def check(root, path, run):
     call("same confirmation", stream(*full), "existing", incident=failure_incident)
     call("second confirmation of the identical error does not become a vote",
          stream(*full, row(46, CONFIRMED, parent=42)), "existing", incident=failure_incident)
+    # Both identity endpoints of a confirmed failure must remain valid when
+    # actually observed, but an omitted endpoint cannot invalidate real history.
+    for label, altered in (
+            ("prior error UUID now success", [bare_use, row(42, result(False), human=False, parent=41)]),
+            ("prior error UUID now ambiguous multi-block", [bare_use, row(42, result(True) + [
+                {"type": "image", "source": {}}], human=False, parent=41)]),
+            ("prior error UUID now metadata", [row(42, NEUTRAL, isMeta=True)]),
+            ("prior confirmation UUID now neutral", [row(43, NEUTRAL, parent=42)]),
+            ("prior confirmation UUID now quote", [row(43, "> " + CONFIRMED, parent=42)]),
+            ("prior confirmation UUID changed parent", [row(43, CONFIRMED, parent=1)]),
+            ("prior human report UUID lost reported failure", [row(40, NEUTRAL)])):
+        payload = stream(neutral, *altered)
+        m2_ready(label, payload)
+        call(label, payload, None, incident=failure_incident)
+        payload = stream(neutral, row(47, PREDEPLOY), *altered)
+        m2_ready(label + " mixed batch", payload)
+        call(label + " rolls back unrelated new cue", payload, None, incident=failure_incident)
+    assert receipts(path, incident=failure_incident) == [report_tuple, resolved_tuple]
+    call("earlier report plus valid unresolved prefix", stream(*prefix), "existing", incident=failure_incident)
+    error_only = [neutral, bare_use, error]
+    confirmation_only = [neutral, confirmation]
+    call("valid partial containing only original error", stream(*error_only), "pending", incident=failure_incident)
+    call("valid partial containing only original confirmation", stream(*confirmation_only), "pending", incident=failure_incident)
+    call("valid error partial and independent new cue", stream(*error_only, row(47, PREDEPLOY)),
+         "recorded", incident=failure_incident)
+    call("valid confirmation partial and independent new cue", stream(*confirmation_only, row(48, DIRECT)),
+         "recorded", incident=failure_incident)
+    assert receipts(path, incident=failure_incident) == [report_tuple, resolved_tuple,
+        correction(47, action="verify_generated_before_deploy"), correction(48)]
+    call("full old failure snapshot after valid partials", stream(*full), "existing", incident=failure_incident)
     # Full one-shot normalization and prefix+append have the same actual refs and durable shape.
     call("one-shot normalized receipts", stream(*[{**r, "sessionId": RESUME} for r in full]),
          "recorded", source=RESUME, incident=failure_incident)

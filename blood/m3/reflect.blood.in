@@ -36,12 +36,26 @@ priv fn reflect_gate(mut db: bsqlite.Database, project: str, runtime: str, sourc
     security_collect(mut db,project,runtime,context,now,input,home)?
 }
 
+priv fn reflect_errors(turns: Vec<ReflectTurn>) -> Vec<str> {
+    let errors: Vec<str>=[]
+    for i in 0..turns.len() {
+        if turns[i].kind!="tool_error" { continue }
+        let matches=0u64
+        for j in 0..turns.len() {
+            if turns[i].id==turns[j].id { matches=matches+1 }
+        }
+        if matches==1 { errors.push(turns[i].id.clone()) }
+    }
+    move errors
+}
+
 priv fn reflect_write(mut db: bsqlite.Database, project: str, runtime: str, source: str,
         context: str, task: str, incident: str, now: i64, input: str, home: str,
+        observed: Vec<str>, errors: Vec<str>, confirmations: Vec<ReflectConfirmation>,
         candidates: Vec<ReflectCandidate>) -> str needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
     let check=reflect_gate(mut db,project,runtime,source,context,task,incident,now,input,home)?
     if !(check is .Ready) { return reflect_not_ready(check) }
-    reflect_store_inside(mut db,project,runtime,source,task,incident,now,candidates)?
+    reflect_store_inside(mut db,project,runtime,source,task,incident,now,observed,errors,confirmations,candidates)?
 }
 
 // Local rehearsal only. Do not discover sessions, advance the M2 offset, run a
@@ -52,10 +66,11 @@ pub fn memory_reflect(mut db: bsqlite.Database, project: str, runtime: str, sour
     let check=reflect_gate(mut db,project,runtime,source,context,task,incident,now,input,home)?
     if !(check is .Ready) { return reflect_not_ready(check) }
     let .Some(turns)=reflect_input(input,source) else { return "denied" }
-    let .Some(candidates)=reflect_candidates(turns,home) else { return "pending" }
-    if candidates.is_empty() { return "pending" }
+    let .Some(observed)=reflect_input_refs(input,source) else { return "denied" }
+    let .Some(analysis)=reflect_candidates(turns,home) else { return "pending" }
+    let errors=reflect_errors(turns)
     let _=db.exec("BEGIN IMMEDIATE")?
-    let receipt=match try reflect_write(mut db,project,runtime,source,context,task,incident,now,input,home,candidates) {
+    let receipt=match try reflect_write(mut db,project,runtime,source,context,task,incident,now,input,home,observed,errors,analysis.confirmations,analysis.candidates) {
         .Ok(value) => value,
         .Err(error) => { let _=db.exec("ROLLBACK")?; fail error },
     }

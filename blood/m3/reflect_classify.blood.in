@@ -15,6 +15,19 @@ pub struct ReflectCandidate {
     pub verified: bool,
 }
 
+// A hint ties an actually observed exact human confirmation to its native
+// parent when a partial capture omits the earlier tool pair. It is solely
+// for reconciling an existing receipt, never a substitute for an error.
+pub struct ReflectConfirmation {
+    pub id: str,
+    pub parent: str,
+}
+
+pub struct ReflectAnalysis {
+    pub candidates: Vec<ReflectCandidate>,
+    pub confirmations: Vec<ReflectConfirmation>,
+}
+
 // Only explicit current scope/duration expressions. Other projects, paths,
 // negations, quotations and unmatched tails cannot be inferred from keywords.
 priv fn rc_frame(input: str) -> (str,str,str) {
@@ -134,8 +147,9 @@ priv fn rc_observed_error(turns: Vec<ReflectTurn>, pos: u64) -> Option<str> {
     .Some(move parent)
 }
 
-pub fn reflect_candidates(turns: Vec<ReflectTurn>, home: str) -> Option<Vec<ReflectCandidate>> {
+pub fn reflect_candidates(turns: Vec<ReflectTurn>, home: str) -> Option<ReflectAnalysis> {
     let output: Vec<ReflectCandidate> = []
+    let confirmations: Vec<ReflectConfirmation> = []
     if turns.len()>512 { return .None }
     let parts: Vec<str> = []
     let size=0u64
@@ -151,7 +165,7 @@ pub fn reflect_candidates(turns: Vec<ReflectTurn>, home: str) -> Option<Vec<Refl
            std.text.split(t.text,"\n").len()!=1 || std.text.split(t.text,"\r").len()!=1 { return .None }
         size=size+t.text.len(); parts.push(t.text.clone())
     }
-    if parts.is_empty() { return .Some(move output) }
+    if parts.is_empty() { return .Some(ReflectAnalysis{candidates:move output,confirmations:move confirmations}) }
     parts.push("[reflect-complete]")
     // One pass over ALL human fragments before interpreting any text. The
     // mask can withhold a split credential or collapse a multiline secret;
@@ -169,6 +183,10 @@ pub fn reflect_candidates(turns: Vec<ReflectTurn>, home: str) -> Option<Vec<Refl
         let line=std.text.ascii_lower_str(std.text.trim(safe[n])); n=n+1
         if std.text.ends_with(line,".") { line=line[0..line.len()-1].clone() }
         if rc_confirmation(line) {
+            // Exact text was interpreted only after the complete masking pass;
+            // a canonical parent hint does not prove an observed error exists.
+            if !reflect_input_uuid(t.ref_id) || t.ref_id==t.id { continue }
+            confirmations.push(ReflectConfirmation{id:t.id.clone(),parent:t.ref_id.clone()})
             let .Some(error_id)=rc_observed_error(turns,i) else { continue }
             let prior=false
             for previous in output { if previous.source_ref==error_id { prior=true; break } }
@@ -196,5 +214,5 @@ pub fn reflect_candidates(turns: Vec<ReflectTurn>, home: str) -> Option<Vec<Refl
                 resolution_ref:"",category:"reported_failure",action_code:"reported_failure",known:false,verified:false})
         }
     }
-    .Some(move output)
+    .Some(ReflectAnalysis{candidates:move output,confirmations:move confirmations})
 }
