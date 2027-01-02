@@ -1,0 +1,206 @@
+namespace skillforge_provider
+
+priv fn context(runtime: str) -> RouteContext {
+    RouteContext{runtime:runtime.clone(),purpose:"analysis",phase:"not_sent",content:"masked_summary",
+        paid_requested:false,bridge_busy:false,prior_vendor:"",prior_model:"",prior_chat:""}
+}
+priv fn candidate(route: str) -> RouteCandidate {
+    RouteCandidate{route:route.clone(),state:"ready",allowed:true,account_match:true,chat_match:true,
+        retention_match:true,budget_ready:true,price:"free",paid_approved:false,
+        vendor:"fixture-vendor-b",model:"fixture-model-b",chat:"fixture-chat-b"}
+}
+priv fn matches(plan: RoutePlan,status: str,route: str,reason: str) -> bool {
+    plan.status==status && plan.route==route && plan.reason==reason && plan.dispatch=="disabled"
+}
+pub fn main() -> u8 { 0 }
+
+test "provider route Claude fixed label order" {
+    let preferred=candidate("claude")
+    let lower=candidate("claude_sub")
+    assert matches(provider_route_plan(context("claude_code"),[lower.clone(),preferred.clone()]),"planned","claude","eligible_label")
+    preferred.state="unavailable"
+    assert matches(provider_route_plan(context("claude_code"),[lower,preferred]),"planned","claude_sub","eligible_label")
+    assert matches(provider_route_plan(context("claude_code"),[]),"wait","","no_eligible_route")
+}
+test "provider route Codex fixed label order" {
+    let primary=candidate("openai")
+    let lower=candidate("openai_sub")
+    let dastra=candidate("dastra")
+    let other=candidate("usagi_dot")
+    assert matches(provider_route_plan(context("codex"),[other.clone(),dastra.clone(),lower.clone(),primary.clone()]),"planned","openai","eligible_label")
+    primary.state="unavailable"
+    assert matches(provider_route_plan(context("codex"),[other.clone(),dastra.clone(),lower.clone(),primary.clone()]),"planned","openai_sub","eligible_label")
+    lower.state="unknown"
+    assert matches(provider_route_plan(context("codex"),[other.clone(),dastra.clone(),lower.clone(),primary.clone()]),"planned","dastra","eligible_label")
+    dastra.state="unavailable"
+    assert matches(provider_route_plan(context("codex"),[other.clone(),dastra.clone(),lower.clone(),primary.clone()]),"planned","usagi_dot","eligible_label")
+    other.allowed=false
+    assert matches(provider_route_plan(context("codex"),[other,dastra,lower,primary]),"wait","","no_eligible_route")
+}
+test "provider route Antigravity supplied labels only" {
+    let primary=candidate("gemini")
+    let lower=candidate("gemination")
+    assert matches(provider_route_plan(context("antigravity"),[lower.clone(),primary.clone()]),"planned","gemini","eligible_label")
+    primary.state="unavailable"
+    assert matches(provider_route_plan(context("antigravity"),[candidate("openai"),lower,primary.clone()]),"planned","gemination","eligible_label")
+    assert matches(provider_route_plan(context("antigravity"),[primary,candidate("unknown")]),"wait","","no_eligible_route")
+}
+test "provider route independent supplied scope and budget facts" {
+    let c=candidate("claude")
+    let ctx=context("claude_code")
+    c.allowed=false
+    assert matches(provider_route_plan(ctx.clone(),[c.clone()]),"wait","","no_eligible_route")
+    c.allowed=true
+    c.account_match=false
+    assert matches(provider_route_plan(ctx.clone(),[c.clone()]),"wait","","no_eligible_route")
+    c.account_match=true
+    c.chat_match=false
+    assert matches(provider_route_plan(ctx.clone(),[c.clone()]),"wait","","no_eligible_route")
+    c.chat_match=true
+    c.retention_match=false
+    assert matches(provider_route_plan(ctx.clone(),[c.clone()]),"wait","","no_eligible_route")
+    c.retention_match=true
+    c.budget_ready=false
+    assert matches(provider_route_plan(ctx.clone(),[c.clone(),candidate("claude_sub")]),"planned","claude_sub","eligible_label")
+    c.budget_ready=true
+    c.state="unknown"
+    assert matches(provider_route_plan(ctx,[c]),"wait","","no_eligible_route")
+}
+test "provider route paid label needs separate explicit request" {
+    let ctx=context("claude_code")
+    let free=candidate("claude")
+    free.state="unavailable"
+    let paid=candidate("claude_sub")
+    paid.price="paid"
+    paid.paid_approved=true
+    assert matches(provider_route_plan(ctx.clone(),[free.clone(),paid.clone()]),"wait","","no_eligible_route")
+    ctx.paid_requested=true
+    paid.paid_approved=false
+    assert matches(provider_route_plan(ctx.clone(),[free.clone(),paid.clone()]),"wait","","no_eligible_route")
+    paid.paid_approved=true
+    assert matches(provider_route_plan(ctx.clone(),[free.clone(),paid.clone()]),"planned","claude_sub","eligible_label")
+    paid.price="unknown"
+    assert matches(provider_route_plan(ctx,[free,paid]),"wait","","no_eligible_route")
+}
+test "provider route shared bridge busy label" {
+    let ctx=context("codex")
+    let da=candidate("dastra")
+    let ua=candidate("usagi_dot")
+    ctx.bridge_busy=true
+    assert matches(provider_route_plan(ctx.clone(),[ua.clone(),da.clone()]),"wait","","bridge_busy")
+    assert matches(provider_route_plan(ctx.clone(),[ua.clone(),da.clone(),candidate("openai")]),"planned","openai","eligible_label")
+    ctx.bridge_busy=false
+    assert matches(provider_route_plan(ctx,[ua,da]),"planned","dastra","eligible_label")
+}
+test "provider route unresolved attempt never plans automatic fallback" {
+    let ctx=context("codex")
+    for phase in ["auth_failed","post_send_unknown","storage_failed","pre_send_error"] {
+        ctx.phase=phase.clone()
+        assert matches(provider_route_plan(ctx.clone(),[candidate("openai"),candidate("dastra")]),"wait","",phase)
+    }
+    ctx.phase="not_sent"
+    let failed=candidate("openai")
+    failed.state="auth_failed"
+    assert matches(provider_route_plan(ctx,[failed,candidate("openai_sub"),candidate("dastra")]),"wait","","auth_failed")
+}
+test "provider route cross review label distinction only" {
+    let ctx=context("codex")
+    ctx.purpose="cross_review"
+    let c=candidate("openai")
+    assert matches(provider_route_plan(ctx.clone(),[c.clone()]),"wait","","review_identity_unknown")
+    ctx.prior_vendor="fixture-vendor-a"
+    ctx.prior_model="fixture-model-a"
+    ctx.prior_chat="fixture-chat-a"
+    c.vendor=ctx.prior_vendor.clone()
+    assert matches(provider_route_plan(ctx.clone(),[c.clone()]),"wait","","no_eligible_route")
+    c.vendor="fixture-vendor-b"
+    c.model=ctx.prior_model.clone()
+    assert matches(provider_route_plan(ctx.clone(),[c.clone()]),"wait","","no_eligible_route")
+    c.model="fixture-model-b"
+    c.chat=ctx.prior_chat.clone()
+    assert matches(provider_route_plan(ctx.clone(),[c.clone()]),"wait","","no_eligible_route")
+    c.chat="fixture-chat-b"
+    assert matches(provider_route_plan(ctx,[c]),"planned","openai","eligible_label")
+}
+test "provider route fixed payload and scope labels" {
+    let ctx=context("codex")
+    let da=candidate("dastra")
+    ctx.content="raw"
+    assert matches(provider_route_plan(ctx.clone(),[da.clone()]),"wait","","masked_summary_required")
+    ctx.content="private_instruction"
+    assert matches(provider_route_plan(ctx.clone(),[da.clone()]),"wait","","masked_summary_required")
+    ctx.content="masked_summary"
+    ctx.runtime="other"
+    assert matches(provider_route_plan(ctx.clone(),[da.clone()]),"wait","","unknown_runtime")
+    ctx.runtime="codex"
+    ctx.purpose="other"
+    assert matches(provider_route_plan(ctx.clone(),[da.clone()]),"wait","","unknown_purpose")
+    ctx.purpose="analysis"
+    ctx.phase="unknown"
+    assert matches(provider_route_plan(ctx,[da]),"wait","","unknown_phase")
+}
+test "provider route conflicting candidate and stable repeated plan" {
+    let ctx=context("codex")
+    let first=candidate("openai")
+    let second=first.clone()
+    second.state="unavailable"
+    assert matches(provider_route_plan(ctx.clone(),[first.clone(),second]),"wait","","ambiguous_candidate")
+    let supplied: Vec<RouteCandidate>=[candidate("openai_sub"),first]
+    for _ in 0..3 {
+        assert matches(provider_route_plan(ctx.clone(),supplied.clone()),"planned","openai","eligible_label")
+    }
+    assert ctx.phase=="not_sent" && supplied[1].state=="ready"
+}
+test "provider route lower priority ambiguity precedes selection" {
+    let primary=candidate("openai")
+    let later=candidate("dastra")
+    let conflicting=later.clone()
+    conflicting.allowed=false
+    assert matches(provider_route_plan(context("codex"),[primary.clone(),later.clone(),later.clone()]),"wait","","ambiguous_candidate")
+    assert matches(provider_route_plan(context("codex"),[conflicting.clone(),later.clone(),primary.clone()]),"wait","","ambiguous_candidate")
+    assert matches(provider_route_plan(context("codex"),[primary.clone(),later.clone(),conflicting]),"wait","","ambiguous_candidate")
+    assert matches(provider_route_plan(context("codex"),[primary.clone(),later]),"planned","openai","eligible_label")
+    assert matches(provider_route_plan(context("claude_code"),[candidate("claude"),candidate("claude_sub"),candidate("claude_sub")]),"wait","","ambiguous_candidate")
+    assert matches(provider_route_plan(context("antigravity"),[candidate("gemini"),candidate("gemination"),candidate("gemination")]),"wait","","ambiguous_candidate")
+    // Labels outside the requested runtime do not participate in selection.
+    assert matches(provider_route_plan(context("codex"),[primary,candidate("claude"),candidate("claude")]),"planned","openai","eligible_label")
+}
+test "provider route static eligibility precedes candidate hold" {
+    let ctx=context("codex")
+    let failed=candidate("openai")
+    let lower=candidate("openai_sub")
+    failed.state="auth_failed"
+    failed.price="unknown"
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.price="paid"
+    failed.paid_approved=true
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    ctx.paid_requested=true
+    failed.paid_approved=false
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.paid_approved=true
+    failed.budget_ready=false
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"wait","","auth_failed")
+    failed.price="free"
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"wait","","auth_failed")
+    ctx.purpose="cross_review"
+    ctx.prior_vendor="fixture-vendor-a"
+    ctx.prior_model="fixture-model-a"
+    ctx.prior_chat="fixture-chat-a"
+    failed.vendor=ctx.prior_vendor.clone()
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.vendor="fixture-vendor-b"
+    failed.model=ctx.prior_model.clone()
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.model="fixture-model-b"
+    failed.chat=ctx.prior_chat.clone()
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.chat=""
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.chat="fixture-chat-b"
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"wait","","auth_failed")
+    // Attempt-level failure always holds, independent of candidate labels.
+    failed.price="unknown"
+    ctx.phase="auth_failed"
+    assert matches(provider_route_plan(ctx,[failed,lower]),"wait","","auth_failed")
+}

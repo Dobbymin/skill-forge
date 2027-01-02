@@ -1,0 +1,134 @@
+namespace skillforge_budget
+
+// Numeric identities and supplied synthetic accounting only. The caller
+// would establish scope and real serialized token measurement separately.
+pub struct BudgetKey {
+    pub id: u64,
+    pub version: u64,
+}
+pub struct BudgetItem {
+    pub key: BudgetKey,
+    pub band: u64,
+    pub rank: u64,
+    pub body: Option<u64>,
+    pub framing: Option<u64>,
+}
+pub struct BudgetPlan {
+    pub status: str,
+    pub total: Option<u64>,
+    pub envelope: Option<u64>,
+    pub bands: Vec<u64>,
+    pub selected: Vec<BudgetKey>,
+}
+
+priv fn budget_stop(status: str) -> BudgetPlan {
+    BudgetPlan{status:status.clone(),total:.None,envelope:.None,bands:[],selected:[]}
+}
+priv fn budget_same_key(a: BudgetKey,b: BudgetKey) -> bool {
+    a.id==b.id && a.version==b.version
+}
+priv fn budget_contains(keys: Vec<BudgetKey>, key: BudgetKey) -> bool {
+    for k in keys { if budget_same_key(k,key) { return true } }
+    false
+}
+priv fn budget_equal_item(a: BudgetItem,b: BudgetItem) -> bool {
+    budget_same_key(a.key,b.key) && a.band==b.band && a.rank==b.rank &&
+        a.body==b.body && a.framing==b.framing
+}
+priv fn budget_add(a: u64,b: u64) -> Option<u64> {
+    if b>18446744073709551615u64-a { return .None }
+    .Some(a+b)
+}
+
+@derive(Eq, Ord)
+priv struct BudgetOrder {
+    rank: u64,
+    id: u64,
+    version: u64,
+    band: u64,
+    cost: u64,
+}
+
+// Bands are 0=Global, 1=Project, 2=index, 3=request. Smaller rank wins;
+// equal ranks use numeric synthetic source ID and version. Whole items only.
+// Supplied frame costs belong to their item/band, retained context occupies
+// its original band, and the fixed envelope is counted once in the total.
+// No actual tokenizer or collection occurs.
+pub fn budget_plan(items: Vec<BudgetItem>, seen: Vec<BudgetKey>,
+        envelope: Option<u64>, retained: Vec<Option<u64>>) -> BudgetPlan {
+    if items.len()>256 || seen.len()>256 || retained.len()!=4 { return budget_stop("pending") }
+    for key in seen { if key.id==0 || key.version==0 { return budget_stop("pending") } }
+    let unique: Vec<BudgetItem>=[]
+    for item in items {
+        if item.key.id==0 || item.key.version==0 || item.band>=4 { return budget_stop("pending") }
+        let repeated=false
+        for old in unique {
+            if budget_same_key(old.key,item.key) {
+                if !budget_equal_item(old,item) { return budget_stop("pending") }
+                repeated=true; break
+            }
+        }
+        if !repeated { unique.push(item.clone()) }
+    }
+    let .Some(fixed)=envelope else { return budget_stop("manual_pending") }
+    if fixed>5000 { return budget_stop("pending") }
+    let caps: Vec<u64>=[500,500,1000,3000]
+    let counts: Vec<u64>=[]
+    let total=fixed
+    // Retained context is fixed occupancy: removing new items cannot repair
+    // an already exceeded band or aggregate, and unknown occupancy is manual.
+    for b in 0..caps.len() {
+        let .Some(n)=retained[b] else { return budget_stop("manual_pending") }
+        if n>caps[b] { return budget_stop("pending") }
+        let .Some(sum)=budget_add(total,n) else { return budget_stop("pending") }
+        total=sum
+        counts.push(n)
+    }
+    if total>5000 { return budget_stop("pending") }
+    let ranks: Vec<BudgetOrder>=[]
+    for item in unique {
+        // Already-included synthetic versions are not re-included. They do
+        // not need a new supplied count. Any retained occupancy is separate.
+        if budget_contains(seen,item.key) { continue }
+        let .Some(body)=item.body else { return budget_stop("manual_pending") }
+        let .Some(framing)=item.framing else { return budget_stop("manual_pending") }
+        let .Some(cost)=budget_add(body,framing) else { return budget_stop("pending") }
+        ranks.push(BudgetOrder{rank:item.rank,id:item.key.id,version:item.key.version,band:item.band,cost:cost})
+    }
+    ranks.sort()
+    let keep: Vec<bool>=[]
+    for row in ranks {
+        let .Some(next)=budget_add(counts[row.band],row.cost) else { return budget_stop("pending") }
+        let .Some(sum)=budget_add(total,row.cost) else { return budget_stop("pending") }
+        counts[row.band]=next
+        total=sum
+        keep.push(true)
+    }
+    // First satisfy every band independently, discarding its lowest-ranked
+    // whole items; then satisfy the aggregate including the fixed envelope.
+    for j in 0..ranks.len() {
+        let i=ranks.len()-1-j
+        let row=ranks[i].clone()
+        if counts[row.band]>caps[row.band] {
+            counts[row.band]=counts[row.band]-row.cost
+            total=total-row.cost
+            keep[i]=false
+        }
+    }
+    for j in 0..ranks.len() {
+        if total<=5000 { break }
+        let i=ranks.len()-1-j
+        if !keep[i] { continue }
+        let row=ranks[i].clone()
+        counts[row.band]=counts[row.band]-row.cost
+        total=total-row.cost
+        keep[i]=false
+    }
+    if total>5000 { return budget_stop("pending") }
+    for b in 0..caps.len() { if counts[b]>caps[b] { return budget_stop("pending") } }
+    let chosen: Vec<BudgetKey>=[]
+    for i in 0..ranks.len() {
+        if keep[i] { chosen.push(BudgetKey{id:ranks[i].id,version:ranks[i].version}) }
+    }
+    BudgetPlan{status:"planned",total:.Some(total),envelope:.Some(fixed),bands:move counts,selected:move chosen}
+}
