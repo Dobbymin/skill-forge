@@ -10,11 +10,16 @@ RECORD = re.compile(
 )
 
 
-def gate(pr, head):
+def gate(pr, head, branch, number, allow_merged_cleanup=False):
     if not re.fullmatch(r"[0-9a-f]{40}", head):
         raise ValueError("invalid local HEAD")
-    if pr.get("headRefOid") != head or pr.get("baseRefName") != "main" or pr.get("state") != "OPEN":
-        raise ValueError("PR state, base or HEAD mismatch")
+    if (pr.get("headRefOid") != head or pr.get("baseRefName") != "main"
+            or pr.get("headRefName") != branch or pr.get("number") != number):
+        raise ValueError("PR, branch, base or HEAD mismatch")
+    if allow_merged_cleanup and pr.get("state") == "MERGED":
+        return
+    if pr.get("state") != "OPEN":
+        raise ValueError("PR is not open")
     body = pr.get("body")
     if not isinstance(body, str):
         raise ValueError("missing review evidence")
@@ -45,8 +50,11 @@ def gate(pr, head):
 
 if __name__ == "__main__":
     try:
-        gate(json.load(sys.stdin), sys.argv[1])
+        args = sys.argv[1:]
+        if len(args) not in (3, 4) or (len(args) == 4 and args[3] != "--allow-merged-cleanup"):
+            raise ValueError("usage: <HEAD> <branch> <PR> [--allow-merged-cleanup]")
+        gate(json.load(sys.stdin), args[0], args[1], int(args[2]), len(args) == 4)
     except (ValueError, TypeError, AttributeError, IndexError) as error:
         print(f"review gate: {error}", file=sys.stderr)
         sys.exit(1)
-    print("review gate: exact HEAD, two model families and self review")
+    print("review gate: exact PR/HEAD; open-review evidence or merged cleanup")

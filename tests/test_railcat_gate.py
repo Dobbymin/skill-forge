@@ -30,8 +30,9 @@ class ReviewGate(unittest.TestCase):
             ([gpt, gemini, own, own], 1),
         ]:
             result = subprocess.run(
-                [sys.executable, "-B", GATE, HEAD], input=json.dumps({
+                [sys.executable, "-B", GATE, HEAD, "fix/99-fixture", "99"], input=json.dumps({
                     "headRefOid": HEAD, "baseRefName": "main", "state": "OPEN",
+                    "number": 99, "headRefName": "fix/99-fixture",
                     "body": "\n".join(lines),
                 }).encode(), capture_output=True, timeout=10,
             )
@@ -51,6 +52,7 @@ class FinalMergeGate(unittest.TestCase):
             git("init", "-q")
             git("-c", "user.name=Fixture", "-c", "user.email=x@example.invalid",
                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+            git("switch", "-c", "fix/99-fixture")
             head = git("rev-parse", "HEAD")
             scripts = cwd / "scripts"
             scripts.mkdir()
@@ -62,7 +64,8 @@ class FinalMergeGate(unittest.TestCase):
             upstream.mkdir(parents=True)
             (upstream / "pr.sh").write_text(
                 '#!/usr/bin/env bash\nset -e\npr=$2\nhead=$(git rev-parse HEAD)\n'
-                'gh pr merge "$pr" --squash --match-head-commit "$head"\n')
+                'if [ "$FAKE_MERGED" = yes ]; then printf "cleanup" > "$FAKE_STATE.cleanup"; else\n'
+                'gh pr merge "$pr" --squash --match-head-commit "$head"\nfi\n')
             (fake / "gh").write_text(
                 '#!/usr/bin/env python3\nimport os,sys,pathlib\n'
                 'p=pathlib.Path(os.environ["FAKE_STATE"])\n'
@@ -79,6 +82,7 @@ class FinalMergeGate(unittest.TestCase):
             own = marker(head, "self", "local", "self", "none")
             def pr(lines):
                 return json.dumps({"headRefOid": head, "baseRefName": "main",
+                                   "number": 99, "headRefName": "fix/99-fixture",
                                    "state": "OPEN", "body": "\n".join(lines)})
             for i, (lines, success) in enumerate((
                 ([gpt, gemini, own], True),
@@ -88,12 +92,33 @@ class FinalMergeGate(unittest.TestCase):
                 state = cwd / f"state-{i}"
                 env = dict(base_env, PATH=str(fake) + os.pathsep + base_env["PATH"],
                            RAILCAT_GITHUB_DIR=str(upstream.parent), FAKE_STATE=str(state),
-                           FIRST=pr([gpt, gemini, own]), FINAL=pr(lines))
+                           FIRST=pr([gpt, gemini, own]), FINAL=pr(lines), FAKE_MERGED="no")
                 result = subprocess.run(["bash", scripts / "railcat-merge.sh", "99"],
                                         cwd=cwd, env=env, capture_output=True, timeout=15)
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 self.assertEqual(state.with_suffix(".merged").exists(), success)
                 self.assertEqual(state.read_text(), "2")
+            # A confirmed same-PR merge may resume Railcat cleanup only; all actual
+            # merge invocations are still subject to the OPEN evidence gate.
+            for i, (overrides, success) in enumerate((
+                ({"state": "MERGED"}, True),
+                ({"state": "CLOSED"}, False),
+                ({"state": "MERGED", "headRefOid": "b" * 40}, False),
+                ({"state": "MERGED", "headRefName": "other"}, False),
+                ({"state": "MERGED", "number": 100}, False),
+            )):
+                state = cwd / f"cleanup-{i}"
+                initial = json.loads(pr([]))
+                initial.update(overrides)
+                env = dict(base_env, PATH=str(fake) + os.pathsep + base_env["PATH"],
+                           RAILCAT_GITHUB_DIR=str(upstream.parent), FAKE_STATE=str(state),
+                           FIRST=json.dumps(initial), FINAL=json.dumps(initial), FAKE_MERGED="yes")
+                result = subprocess.run(["bash", scripts / "railcat-merge.sh", "99"],
+                                        cwd=cwd, env=env, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual(Path(str(state) + ".cleanup").exists(), success)
+                self.assertFalse(state.with_suffix(".merged").exists())
+
 
 
 class VerifyLock(unittest.TestCase):

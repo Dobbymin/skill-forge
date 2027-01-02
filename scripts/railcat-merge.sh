@@ -5,10 +5,11 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 : "${RAILCAT_GITHUB_DIR:?set the current Railcat GitHub skill directory}"
 export SF_REVIEW_HEAD=$(git rev-parse HEAD)
+export SF_REVIEW_BRANCH=$(git symbolic-ref --quiet --short HEAD)
 export SF_REVIEW_PR=$1
 export SF_REVIEW_GATE="$PWD/scripts/railcat-review-gate.py"
 export SF_REAL_GH=$(command -v gh)
-"$SF_REAL_GH" pr view "$SF_REVIEW_PR" --json headRefOid,baseRefName,state,body | python3 -B "$SF_REVIEW_GATE" "$SF_REVIEW_HEAD"
+"$SF_REAL_GH" pr view "$SF_REVIEW_PR" --json number,headRefName,headRefOid,baseRefName,state,body | python3 -B "$SF_REVIEW_GATE" "$SF_REVIEW_HEAD" "$SF_REVIEW_BRANCH" "$SF_REVIEW_PR" --allow-merged-cleanup
 # Fail closed if a Railcat upgrade changes the actual merge invocation.
 pr_script="$RAILCAT_GITHUB_DIR/scripts/pr.sh"
 grep -Fq 'gh pr merge "$pr" --squash --match-head-commit "$head"' "$pr_script" || {
@@ -27,8 +28,8 @@ if [ "${1:-}" = pr ] && [ "${2:-}" = merge ]; then
     echo "review gate: unexpected merge invocation" >&2
     exit 1
   }
-  "$SF_REAL_GH" pr view "$SF_REVIEW_PR" --json headRefOid,baseRefName,state,body |
-    python3 -B "$SF_REVIEW_GATE" "$SF_REVIEW_HEAD"
+  "$SF_REAL_GH" pr view "$SF_REVIEW_PR" --json number,headRefName,headRefOid,baseRefName,state,body |
+    python3 -B "$SF_REVIEW_GATE" "$SF_REVIEW_HEAD" "$SF_REVIEW_BRANCH" "$SF_REVIEW_PR"
 fi
 exec "$SF_REAL_GH" "$@"
 SHIM
