@@ -1,0 +1,91 @@
+namespace skillforge_receipt_preview
+
+// Authored labels only. No identity, payload, receipt bytes, time or provider.
+// This contract describes an inert decision, not a persisted job transition.
+pub struct ReceiptObservation {
+    pub state: str,
+    pub confirmation: str,
+    pub local_result: str,
+    pub retries_used: Option<u64>,
+    pub retry_cap: Option<u64>,
+    pub budget_band: str,
+    pub alternative_offered: bool,
+}
+pub struct ReceiptPlan {
+    pub decision: str,
+    pub proposed_state: str,
+    pub reason: str,
+    pub dispatch: str,
+}
+priv fn rp_plan(decision: str, state: str, reason: str) -> ReceiptPlan {
+    ReceiptPlan{decision:decision.clone(),proposed_state:state.clone(),reason:reason.clone(),dispatch:"disabled"}
+}
+priv fn rp_local(local_result: str) -> ReceiptPlan {
+    if local_result=="verified" {
+        return rp_plan("local_recovery_proposal","received_unstored","supplied_verified_local_result")
+    }
+    rp_plan("hold_local","received_unstored","local_verification_pending")
+}
+
+// The only positive scheduling *candidate* is a supplied pre-send transient
+// error with nonconflicting facts, a known effective bound, and an eligible band.
+// The alternative-offered label never grants authority or changes this plan.
+pub fn receipt_plan(obs: ReceiptObservation) -> ReceiptPlan {
+    if obs.state=="sent_unknown" {
+        if obs.confirmation=="confirmed_received" {
+            return rp_local(obs.local_result.clone())
+        }
+        if obs.confirmation=="confirmed_rejected" {
+            return rp_plan("terminal_rejected","rejected","supplied_confirmed_rejection")
+        }
+        if obs.confirmation=="confirmed_stored" {
+            return rp_plan("terminal_stored","stored","supplied_confirmed_storage")
+        }
+        // A confirmed absence of transmission alone is not a confirmed
+        // transient error, and grants no retry policy or permission.
+        if obs.confirmation=="confirmed_not_sent" {
+            return rp_plan("hold_unknown","sent_unknown","confirmed_not_sent_review")
+        }
+        if obs.confirmation=="not_checked" {
+            return rp_plan("hold_unknown","sent_unknown","confirmation_needed")
+        }
+        return rp_plan("hold_unknown","sent_unknown","confirmation_pending")
+    }
+    if obs.state=="received_unstored" {
+        if obs.confirmation!="not_checked" && obs.confirmation!="confirmed_received" {
+            return rp_plan("hold_local","received_unstored","inconsistent_observation")
+        }
+        return rp_local(obs.local_result.clone())
+    }
+    if obs.state=="auth_failure" {
+        return rp_plan("manual_required","auth_failure","user_action_required")
+    }
+    if obs.state=="rejected" {
+        return rp_plan("terminal_rejected","rejected","rejected")
+    }
+    if obs.state=="stored" {
+        return rp_plan("terminal_stored","stored","stored")
+    }
+    if obs.state!="pre_send_transient" {
+        return rp_plan("manual_pending","unknown","unknown_state")
+    }
+    if (obs.confirmation!="not_checked" && obs.confirmation!="confirmed_not_sent") ||
+        obs.local_result!="none" {
+        return rp_plan("manual_pending","pre_send_transient","inconsistent_observation")
+    }
+    let .Some(used)=obs.retries_used else {
+        return rp_plan("manual_pending","pre_send_transient","retry_count_unknown")
+    }
+    let .Some(cap)=obs.retry_cap else {
+        return rp_plan("manual_pending","pre_send_transient","retry_cap_unknown")
+    }
+    // Q24/Q34: supplied effective cap cannot increase the initial global cap.
+    let effective=if cap<2u64 { cap } else { 2u64 }
+    if used>=effective {
+        return rp_plan("hold_limit","pre_send_transient","retry_cap_reached")
+    }
+    if obs.budget_band!="normal" && obs.budget_band!="reduced" {
+        return rp_plan("manual_pending","pre_send_transient","budget_not_eligible")
+    }
+    rp_plan("next_tick_candidate","pre_send_transient","supplied_pre_send_transient")
+}

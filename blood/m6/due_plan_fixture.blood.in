@@ -1,0 +1,154 @@
+namespace skillforge_due
+
+priv fn fixture_clock() -> TickClock {
+    TickClock{confirmed:true,now:.Some(35),previous:.Some(5)}
+}
+priv fn fixture_group(project: u64,kind: str) -> DueGroup {
+    DueGroup{project:project,kind:kind.clone(),completion_known:true,last_completed_occurrence:.None,
+        last_completed_due:.None,activity:"idle",lease_until:.None}
+}
+priv fn fixture_slot(project: u64,kind: str,occurrence: u64,due: u64,completed: bool) -> DueSlot {
+    DueSlot{project:project,kind:kind.clone(),occurrence:occurrence,due:due,completed:completed}
+}
+priv fn fixture_groups() -> Vec<DueGroup> {
+    [fixture_group(2,"analysis"),fixture_group(1,"cleanup"),fixture_group(1,"analysis")]
+}
+priv fn fixture_slots() -> Vec<DueSlot> {
+    [fixture_slot(1,"analysis",1,10,false),fixture_slot(1,"analysis",2,20,false),fixture_slot(1,"analysis",3,30,false),
+     fixture_slot(1,"analysis",4,40,false),fixture_slot(1,"cleanup",5,15,false),fixture_slot(2,"analysis",6,50,false)]
+}
+priv fn fixture_count(value: Option<u64>) -> str {
+    let .Some(n)=value else { return "-" }
+    "$n"
+}
+priv fn fixture_wire(name: str,plan: DuePlan) -> str {
+    let out="\ncase\t$name\t${plan.status}"
+    for g in plan.groups {
+        let occurrence=fixture_count(g.occurrence)
+        let due=fixture_count(g.due)
+        out.push("\ngroup\t${g.project}\t${g.kind}\t${g.status}\t$occurrence\t$due")
+    }
+    out
+}
+priv fn fixture_line(g: DueChoice,status: str,occurrence: Option<u64>,due: Option<u64>) -> bool {
+    g.status==status && g.occurrence==occurrence && g.due==due
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.write_err_bytes("due plan fixture takes no arguments\n")?
+            return 2
+        }
+        let out="due-plan/1\nscope\tsynthetic_only\nexecution\tdisabled"
+        out.push(fixture_wire("sleep",due_plan(fixture_clock(),fixture_groups(),fixture_slots())))
+        let g=fixture_group(1,"analysis")
+        g.last_completed_occurrence=.Some(3); g.last_completed_due=.Some(30)
+        let only: Vec<DueSlot>=[fixture_slot(1,"analysis",2,20,false),fixture_slot(1,"analysis",3,30,false),fixture_slot(1,"analysis",4,40,false)]
+        out.push(fixture_wire("completed",due_plan(fixture_clock(),[g.clone()],only)))
+        g.activity="active"; g.lease_until=.Some(40)
+        out.push(fixture_wire("active",due_plan(fixture_clock(),[g.clone()],only)))
+        g.lease_until=.Some(35)
+        out.push(fixture_wire("expired",due_plan(fixture_clock(),[g],only)))
+        let regressed=TickClock{confirmed:true,now:.Some(5),previous:.Some(35)}
+        out.push(fixture_wire("regressed",due_plan(regressed,fixture_groups(),fixture_slots())))
+        let tie: Vec<DueSlot>=[fixture_slot(1,"analysis",1,30,false),fixture_slot(1,"analysis",2,30,false)]
+        out.push(fixture_wire("tie",due_plan(fixture_clock(),[fixture_group(1,"analysis")],tie)))
+        std.sys.Stdio.write_out(out)?
+        0
+    }
+}
+
+test "sleep latest due per group and deterministic order" {
+    let p=due_plan(fixture_clock(),fixture_groups(),fixture_slots())
+    assert p.status=="preview" && p.groups.len()==3
+    assert p.groups[0].project==1 && p.groups[0].kind=="analysis" && fixture_line(p.groups[0],"due_candidate",.Some(3),.Some(30))
+    assert p.groups[1].project==1 && p.groups[1].kind=="cleanup" && fixture_line(p.groups[1],"due_candidate",.Some(5),.Some(15))
+    assert p.groups[2].project==2 && fixture_line(p.groups[2],"inactive",.None,.None)
+    let groups=fixture_groups()
+    let slots=fixture_slots()
+    let reversed_groups: Vec<DueGroup>=[groups[2].clone(),groups[1].clone(),groups[0].clone()]
+    let reversed_slots: Vec<DueSlot>=[slots[5].clone(),slots[4].clone(),slots[3].clone(),slots[2].clone(),slots[1].clone(),slots[0].clone()]
+    assert fixture_wire("same",p)==fixture_wire("same",due_plan(fixture_clock(),reversed_groups,reversed_slots))
+}
+
+test "completed watermark and rows exclude earlier slots" {
+    let g=fixture_group(1,"analysis")
+    g.last_completed_occurrence=.Some(2); g.last_completed_due=.Some(20)
+    let slots: Vec<DueSlot>=[fixture_slot(1,"analysis",1,10,false),fixture_slot(1,"analysis",2,20,false),fixture_slot(1,"analysis",3,30,true)]
+    let p=due_plan(fixture_clock(),[g.clone()],slots.clone())
+    assert fixture_line(p.groups[0],"inactive",.None,.None)
+    slots.push(fixture_slot(1,"analysis",4,34,false))
+    let next=due_plan(fixture_clock(),[g],slots)
+    assert fixture_line(next.groups[0],"due_candidate",.Some(4),.Some(34))
+}
+
+test "active and unknown never propose another slot" {
+    let g=fixture_group(1,"analysis")
+    let slots: Vec<DueSlot>=[fixture_slot(1,"analysis",1,30,false)]
+    g.activity="active"; g.lease_until=.Some(36)
+    assert fixture_line(due_plan(fixture_clock(),[g.clone()],slots.clone()).groups[0],"inactive",.None,.None)
+    g.lease_until=.Some(35)
+    assert fixture_line(due_plan(fixture_clock(),[g.clone()],slots.clone()).groups[0],"hold_unknown",.None,.None)
+    g.lease_until=.None
+    assert fixture_line(due_plan(fixture_clock(),[g.clone()],slots.clone()).groups[0],"hold_unknown",.None,.None)
+    g.activity="unknown"
+    assert fixture_line(due_plan(fixture_clock(),[g],slots).groups[0],"hold_unknown",.None,.None)
+}
+
+test "confirmed supplied clock and regression" {
+    let c=fixture_clock()
+    c.confirmed=false
+    let no=due_plan(c.clone(),fixture_groups(),fixture_slots())
+    assert no.status=="inactive" && no.groups.is_empty()
+    c.confirmed=true; c.now=.None
+    assert due_plan(c.clone(),fixture_groups(),fixture_slots()).status=="inactive"
+    c.now=.Some(10); c.previous=.None
+    assert due_plan(c.clone(),fixture_groups(),fixture_slots()).status=="inactive"
+    c.previous=.Some(11)
+    let regressed=due_plan(c,fixture_groups(),fixture_slots())
+    assert regressed.status=="hold_unknown" && regressed.groups.is_empty()
+}
+
+test "exact duplicates only and missing group facts" {
+    let g=fixture_group(1,"analysis")
+    let s=fixture_slot(1,"analysis",1,30,false)
+    let p=due_plan(fixture_clock(),[g.clone(),g.clone()],[s.clone(),s.clone()])
+    assert p.groups.len()==1 && fixture_line(p.groups[0],"due_candidate",.Some(1),.Some(30))
+    let conflict=s.clone()
+    conflict.due=31
+    let bad=due_plan(fixture_clock(),[g.clone()],[s.clone(),conflict])
+    assert bad.status=="hold_unknown" && bad.groups.is_empty()
+    let missing=due_plan(fixture_clock(),[],[s.clone()])
+    assert missing.status=="hold_unknown" && missing.groups.is_empty()
+    let other=g.clone()
+    other.activity="unknown"
+    assert due_plan(fixture_clock(),[g,other],[s]).status=="hold_unknown"
+}
+
+test "distinct tied latest occurrences held" {
+    let g=fixture_group(1,"analysis")
+    let slots: Vec<DueSlot>=[fixture_slot(1,"analysis",1,30,false),fixture_slot(1,"analysis",2,30,false)]
+    assert fixture_line(due_plan(fixture_clock(),[g.clone()],slots.clone()).groups[0],"hold_unknown",.None,.None)
+    slots.push(fixture_slot(1,"analysis",3,34,false))
+    assert fixture_line(due_plan(fixture_clock(),[g],slots).groups[0],"due_candidate",.Some(3),.Some(34))
+}
+
+test "unknown or contradictory completion facts held" {
+    let g=fixture_group(1,"analysis")
+    let slots: Vec<DueSlot>=[fixture_slot(1,"analysis",1,30,false)]
+    g.completion_known=false
+    assert fixture_line(due_plan(fixture_clock(),[g.clone()],slots.clone()).groups[0],"hold_unknown",.None,.None)
+    g.completion_known=true; g.last_completed_occurrence=.Some(1)
+    assert fixture_line(due_plan(fixture_clock(),[g.clone()],slots.clone()).groups[0],"hold_unknown",.None,.None)
+    g.last_completed_due=.Some(29)
+    assert fixture_line(due_plan(fixture_clock(),[g],slots).groups[0],"hold_unknown",.None,.None)
+}
+
+test "future waiting ignored future completion is uncertain" {
+    let g=fixture_group(1,"monthly_report")
+    let slots: Vec<DueSlot>=[fixture_slot(1,"monthly_report",1,50,false)]
+    assert fixture_line(due_plan(fixture_clock(),[g.clone()],slots.clone()).groups[0],"inactive",.None,.None)
+    slots[0].completed=true
+    assert fixture_line(due_plan(fixture_clock(),[g],slots).groups[0],"hold_unknown",.None,.None)
+}
