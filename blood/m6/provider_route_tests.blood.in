@@ -151,3 +151,17 @@ test "provider route conflicting candidate and stable repeated plan" {
     }
     assert ctx.phase=="not_sent" && supplied[1].state=="ready"
 }
+test "provider route lower priority ambiguity precedes selection" {
+    let primary=candidate("openai")
+    let later=candidate("dastra")
+    let conflicting=later.clone()
+    conflicting.allowed=false
+    assert matches(provider_route_plan(context("codex"),[primary.clone(),later.clone(),later.clone()]),"wait","","ambiguous_candidate")
+    assert matches(provider_route_plan(context("codex"),[conflicting.clone(),later.clone(),primary.clone()]),"wait","","ambiguous_candidate")
+    assert matches(provider_route_plan(context("codex"),[primary.clone(),later.clone(),conflicting]),"wait","","ambiguous_candidate")
+    assert matches(provider_route_plan(context("codex"),[primary.clone(),later]),"planned","openai","eligible_label")
+    assert matches(provider_route_plan(context("claude_code"),[candidate("claude"),candidate("claude_sub"),candidate("claude_sub")]),"wait","","ambiguous_candidate")
+    assert matches(provider_route_plan(context("antigravity"),[candidate("gemini"),candidate("gemination"),candidate("gemination")]),"wait","","ambiguous_candidate")
+    // Labels outside the requested runtime do not participate in selection.
+    assert matches(provider_route_plan(context("codex"),[primary,candidate("claude"),candidate("claude")]),"planned","openai","eligible_label")
+}

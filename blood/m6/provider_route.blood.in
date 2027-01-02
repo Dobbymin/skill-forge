@@ -67,12 +67,20 @@ pub fn provider_route_plan(ctx: RouteContext, supplied: Vec<RouteCandidate>) -> 
         else if ctx.runtime=="antigravity" { ["gemini","gemination"] }
         else { return route_wait("unknown_runtime") }
     if supplied.len()>16 { return route_wait("candidate_limit") }
+    // Validate uniqueness over the entire fixed route list before selection.
+    // An earlier ready route must not hide ambiguity in a later route.
+    for wanted in order.clone() {
+        let hits=0u64
+        for candidate in supplied {
+            if candidate.route==wanted { hits=hits+1 }
+        }
+        if hits>1 { return route_wait("ambiguous_candidate") }
+    }
     let blocked_bridge=false
     for wanted in order {
         let found: Option<RouteCandidate>=.None
         for candidate in supplied {
             if candidate.route!=wanted { continue }
-            if found is .Some(_) { return route_wait("ambiguous_candidate") }
             found=.Some(candidate.clone())
         }
         let .Some(c)=found else { continue }
