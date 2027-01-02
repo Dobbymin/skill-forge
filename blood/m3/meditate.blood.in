@@ -1,0 +1,109 @@
+namespace skillforge
+
+// Audit authorizes DB metadata only. Never call a Git or session-file helper.
+priv fn med_scope(mut db: bsqlite.Database, project: str, runtime: str,
+        context: str, now_s: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now_s<0 || !reflect_input_uuid(project) || !memory_runtime(runtime) ||
+       context.len()>4096 || std.text.split(context,"\0").len()!=1 { return "denied" }
+    let key: Vec<bsqlite.OwnedVal>=[bsqlite.OwnedVal.text(project),bsqlite.OwnedVal.Int(now_s)]
+    if db.query_params("SELECT 1 FROM project p JOIN registration_binding b ON b.project_id=p.id WHERE p.id=?1 AND p.registered_at<=?2",key.view_of())?.len()!=1 { return "denied" }
+    if !security_allowed(mut db,project,runtime,"collect","local",context,now_s)? { return "pending" }
+    "ready"
+}
+
+priv fn med_wire_id(value: str) -> bool {
+    if value=="" || value=="-" || value.len()>512 || value.len()!=std.text.char_count(value) { return false }
+    for i in 0..value.len() {
+        let c=value[i..i+1]
+        if (c<"0" || c>"9") && (c<"A" || c>"Z") && (c<"a" || c>"z") && c!=":" && c!="_" && c!="." && c!="-" { return false }
+    }
+    true
+}
+
+priv fn med_wire_kind(kind: str) -> bool {
+    kind=="duplicate" || kind=="conflict" || kind=="stale" || kind=="dormant" ||
+    kind=="unlinked" || kind=="skip" || kind=="reinforce" || kind=="create" ||
+    kind=="patch" || kind=="review"
+}
+
+// Refuse to substitute masked values: identifiers must retain exact meaning.
+priv fn med_unchanged(mask: Redactor, value: str, home: str) -> bool {
+    let .Some(safe)=security_redact(mask,value,home) else { return false }
+    safe==value
+}
+
+priv fn med_no_split(mask: Redactor, value: str, home: str) -> bool {
+    let .Some(risk)=security_split_risk(mask,value,home) else { return false }
+    !risk
+}
+
+// Fixed allowlisted kinds and opaque IDs only. All-or-nothing serialization.
+priv fn med_wire(findings: Vec<MedFinding>, home: str) -> str {
+    let red: Option<Redactor>=try Redactor.new()
+    let .Some(mask)=red else { return "pending" }
+    let out="meditate/1\nstatus\tready"
+    let ids: Vec<str>=[]
+    for f in findings {
+        if !med_wire_kind(f.kind) || !med_wire_id(f.item) { return "denied" }
+        if f.target!="" && !med_wire_id(f.target) { return "denied" }
+        if !med_unchanged(mask,f.item,home) || (f.target!="" && !med_unchanged(mask,f.target,home)) { return "pending" }
+        ids.push(f.item.clone())
+        if f.target!="" { ids.push(f.target.clone()) }
+        let target=if f.target=="" { "-" } else { f.target.clone() }
+        let row="\nfinding\t${f.kind}\t${f.item}\t$target\t"
+        if out.len()+row.len()>65536 { return "pending" }
+        let refs=f.evidence.clone()
+        refs.sort()
+        let prior=""
+        for id in refs {
+            if !med_wire_id(id) { return "denied" }
+            if id==prior { continue }
+            if !med_unchanged(mask,id,home) { return "pending" }
+            let sep=if prior=="" { 0u64 } else { 1u64 }
+            if out.len()+row.len()+id.len()+sep>65536 { return "pending" }
+            ids.push(id.clone())
+            if prior!="" { row.push(",") }
+            row.push(id.clone())
+            prior=id.clone()
+        }
+        if prior=="" { row.push("-") }
+        if out.len()+row.len()>65536 { return "pending" }
+        out.push(row)
+    }
+    // Scan the actual wire and the emitted opaque ID sequence without
+    // protocol delimiters, to preserve the existing bounded split policy.
+    // No truncation or masked substitution, including on a refused scan.
+    if !med_unchanged(mask,out,home) || !med_no_split(mask,out,home) { return "pending" }
+    if !ids.is_empty() {
+        let joined=std.text.join(ids,"\n")
+        if !med_unchanged(mask,joined,home) || !med_no_split(mask,joined,home) { return "pending" }
+    }
+    out
+}
+
+priv fn med_read(mut db: bsqlite.Database, project: str, runtime: str,
+        context: str, now_s: i64, home: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let gate=med_scope(mut db,project,runtime,context,now_s)?
+    if gate!="ready" { return gate }
+    let .Some(snapshot)=med_snapshot(mut db,project,runtime,now_s)? else { return "pending" }
+    let findings=med_audit(snapshot.clone(),now_s/86400)
+    let proposals=med_decisions(snapshot)
+    for finding in proposals { findings.push(finding.clone()) }
+    med_wire(findings,home)
+}
+
+pub fn memory_meditate(mut db: bsqlite.Database, project: str, runtime: str,
+        context: str, now_s: i64, home: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !rmp_fixture(home) { fail bsqlite.Error.Usage }
+    let initial=med_scope(mut db,project,runtime,context,now_s)?
+    if initial!="ready" { return initial }
+    let _=db.exec("BEGIN DEFERRED")?
+    let output=match try med_read(mut db,project,runtime,context,now_s,home) {
+        .Ok(value) => { let _=db.exec("ROLLBACK")?; value },
+        .Err(error) => { let _=db.exec("ROLLBACK")?; fail error },
+    }
+    // An autocommit read after rollback, not the old snapshot's permission.
+    let final=med_scope(mut db,project,runtime,context,now_s)?
+    if final!="ready" { return final }
+    output
+}

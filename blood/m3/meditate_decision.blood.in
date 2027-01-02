@@ -1,0 +1,151 @@
+namespace skillforge
+
+priv fn mdc_candidate(i: MedItem) -> bool {
+    i.state=="candidate" && (i.kind=="procedure" || i.kind=="skill")
+}
+
+priv fn mdc_find(s: MedSnapshot, id: str) -> Option<MedItem> {
+    for i in s.items { if i.id==id { return .Some(i.clone()) } }
+    .None
+}
+
+priv fn mdc_seen(ids: Vec<str>, id: str) -> bool {
+    for value in ids { if value==id { return true } }
+    false
+}
+
+priv fn mdc_user_category(p: MedProof) -> bool {
+    p.origin=="user" && (p.category=="ordinary" || p.category=="standing" ||
+        p.category=="persistent" || p.category=="direct_correction" ||
+        p.category=="resolved_failure" || p.category=="confirmed_decision")
+}
+
+priv fn mdc_refs(i: MedItem) -> Vec<str> {
+    let refs: Vec<str>=[]
+    for p in i.proofs {
+        if p.id!="" && p.known && p.verified && p.polarity=="for" && mdc_user_category(p) && !mdc_seen(refs,p.id) {
+            refs.push(p.id.clone())
+        }
+    }
+    refs.sort()
+    move refs
+}
+
+priv fn mdc_uncertain(s: MedSnapshot, i: MedItem) -> bool {
+    // The concrete runtime projection cannot certify a shared item's full state.
+    if i.runtime=="shared" || i.version<=0 || !graph_hex64(i.digest) || (i.verdict!="pending" && i.verdict!="pass") { return true }
+    for edge in s.conflicts {
+        if edge.left==i.id || edge.right==i.id { return true }
+    }
+    for p in i.proofs {
+        if p.origin=="model" { continue }
+        if !p.known || p.polarity=="against" { return true }
+        if mdc_user_category(p) && (!p.verified || p.polarity!="for") { return true }
+    }
+    false
+}
+
+priv fn mdc_result(kind: str, item: str, target: str, refs: Vec<str>) -> MedFinding {
+    MedFinding{kind:kind.clone(),item:item.clone(),target:target.clone(),evidence:refs.clone()}
+}
+
+priv fn mdc_fresh(refs: Vec<str>, old: Vec<str>) -> Vec<str> {
+    let fresh: Vec<str>=[]
+    for id in refs { if !mdc_seen(old,id) { fresh.push(id.clone()) } }
+    move fresh
+}
+
+// A report is not a vote, approval, validation receipt, or write plan.
+priv fn mdc_base(s: MedSnapshot, c: MedItem) -> MedFinding {
+    let refs=mdc_refs(c)
+    if refs.is_empty() || mdc_uncertain(s,c) { return mdc_result("review",c.id,"",refs) }
+    let exact: Vec<str>=[]
+    for i in s.items {
+        if i.state=="active" && i.runtime==c.runtime && i.kind==c.kind && i.digest==c.digest { exact.push(i.id.clone()) }
+    }
+    if exact.len()>1 { return mdc_result("review",c.id,"",refs) }
+    let targets: Vec<str>=[]
+    for edge in s.derived {
+        if edge.left!=c.id && edge.right!=c.id { continue }
+        let other=if edge.left==c.id { edge.right.clone() } else { edge.left.clone() }
+        let .Some(i)=mdc_find(s,other) else { return mdc_result("review",c.id,"",refs) }
+        if i.state=="candidate" { continue }
+        let matched=exact.len()==1 && i.id==exact[0]
+        if edge.right!=c.id || i.state!="active" || i.runtime!=c.runtime ||
+            (edge.relation!="derived" && edge.relation!="adapted") ||
+            (!matched && (i.kind!="skill" || i.digest==c.digest)) ||
+            i.verdict!="pass" || mdc_uncertain(s,i) {
+            return mdc_result("review",c.id,"",refs)
+        }
+        if !mdc_seen(targets,i.id) { targets.push(i.id.clone()) }
+    }
+    if targets.len()>1 { return mdc_result("review",c.id,"",refs) }
+    if exact.len()==1 {
+        if targets.len()==1 && targets[0]!=exact[0] { return mdc_result("review",c.id,"",refs) }
+        let .Some(i)=mdc_find(s,exact[0]) else { return mdc_result("review",c.id,"",refs) }
+        if i.verdict!="pass" || mdc_uncertain(s,i) { return mdc_result("review",c.id,"",refs) }
+        return mdc_result("skip",c.id,i.id,refs)
+    }
+    if targets.is_empty() { return mdc_result("create",c.id,"",refs) }
+    let .Some(i)=mdc_find(s,targets[0]) else { return mdc_result("review",c.id,"",refs) }
+    let fresh=mdc_fresh(refs,i.history_ids)
+    if fresh.is_empty() { return mdc_result("review",c.id,"",refs) }
+    mdc_result("patch",c.id,i.id,fresh)
+}
+
+pub fn med_decisions(s: MedSnapshot) -> Vec<MedFinding> {
+    let ids: Vec<str>=[]
+    for i in s.items { if mdc_candidate(i) { ids.push(i.id.clone()) } }
+    ids.sort()
+    let candidates: Vec<MedItem>=[]
+    let base: Vec<MedFinding>=[]
+    for id in ids {
+        let .Some(c)=mdc_find(s,id) else { continue }
+        candidates.push(c.clone())
+        base.push(mdc_base(s,c))
+    }
+    let out: Vec<MedFinding>=[]
+    for n in 0..base.len() {
+        let f=base[n].clone()
+        let c=candidates[n].clone()
+        let refs=mdc_refs(c)
+        // A separately verified no-op skip is not a group mutation proposal.
+        if f.kind=="skip" { out.push(f); continue }
+        // Inspect the WHOLE equal-digest group before choosing a display anchor.
+        // Any uncertain member or materially different action/target makes the
+        // non-skip proposals review-only. IDs cannot settle semantic ambiguity.
+        let uniform=f.kind!="review"
+        let canonical=n
+        if graph_hex64(c.digest) {
+            for k in 0..base.len() {
+                let peer=candidates[k].clone()
+                if peer.runtime!=c.runtime || peer.kind!=c.kind || peer.digest!=c.digest { continue }
+                if base[k].kind=="review" || base[k].kind!=f.kind || base[k].target!=f.target { uniform=false }
+                if k<canonical { canonical=k }
+            }
+        }
+        if !uniform { out.push(mdc_result("review",c.id,"",refs)); continue }
+        // Only coherent non-skip proposals can select a lexical anchor.
+        if canonical==n { out.push(f); continue }
+        let anchor=base[canonical].clone()
+        let origin=candidates[canonical].clone()
+        let old=origin.history_ids.clone()
+        if anchor.kind=="patch" {
+            let .Some(target)=mdc_find(s,anchor.target) else {
+                out.push(mdc_result("review",c.id,"",refs)); continue
+            }
+            for id in target.history_ids { if !mdc_seen(old,id) { old.push(id.clone()) } }
+        }
+        // Only already accepted earlier reinforcement proposals for THIS
+        // anchor reserve IDs. Review or skipped proposals consume nothing.
+        for earlier in out {
+            if earlier.kind=="reinforce" && earlier.target==anchor.item {
+                for id in earlier.evidence { if !mdc_seen(old,id) { old.push(id.clone()) } }
+            }
+        }
+        let fresh=mdc_fresh(refs,old)
+        if fresh.is_empty() { out.push(mdc_result("review",c.id,"",[])); continue }
+        out.push(mdc_result("reinforce",c.id,anchor.item,fresh))
+    }
+    move out
+}

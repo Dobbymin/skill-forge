@@ -1,0 +1,101 @@
+namespace skillforge
+
+priv fn med_duplicate_item(a: MedItem) -> bool {
+    a.version>0 && (a.state=="candidate" || a.state=="active") && graph_hex64(a.digest)
+}
+
+priv fn med_idle_threshold(kind: str) -> i64 {
+    if kind=="correction" || kind=="procedure" { 90i64 }
+    else if kind=="failure" { 180i64 } else { 0i64 }
+}
+
+priv fn med_audit_order(kind: str) -> u64 {
+    if kind=="duplicate" { 0u64 }
+    else if kind=="conflict" { 1u64 }
+    else if kind=="stale" { 2u64 }
+    else if kind=="dormant" { 3u64 } else { 4u64 }
+}
+
+@derive(Eq, Ord)
+priv struct MedAuditRank {
+    order: u64,
+    item: str,
+    target: str,
+    index: u64,
+}
+
+// Snapshot is already restricted to the approved project/runtime. All
+// findings are proposals; neither digest equality nor edge presence proves
+// that a merge, conflict resolution, or state change has been approved.
+pub fn med_audit(s: MedSnapshot, day: i64) -> Vec<MedFinding> {
+    let out: Vec<MedFinding>=[]
+    if day<0 { return out }
+    // An exact duplicate group has one canonical lexical ID for display,
+    // not a winner. Retained historical versions are NOT fresh duplicates.
+    for i in 0..s.items.len() {
+        let a=s.items[i].clone()
+        if !med_duplicate_item(a) { continue }
+        let first=a.id.clone()
+        for b in s.items {
+            if med_duplicate_item(b) && b.runtime==a.runtime && b.kind==a.kind &&
+               b.digest==a.digest && b.id<first { first=b.id.clone() }
+        }
+        if first!=a.id {
+            out.push(MedFinding{kind:"duplicate",item:first.clone(),target:a.id.clone(),evidence:[]})
+        }
+    }
+    // The loader supplies only unresolved conflict edges. Independently
+    // confirm both endpoints remain visible in the same runtime lane.
+    for edge in s.conflicts {
+        if edge.relation!="conflict" || edge.left==edge.right { continue }
+        let left=if edge.left<edge.right { edge.left.clone() } else { edge.right.clone() }
+        let right=if edge.left<edge.right { edge.right.clone() } else { edge.left.clone() }
+        let lr=""
+        let rr=""
+        for a in s.items {
+            if a.id==left { lr=a.runtime.clone() }
+            if a.id==right { rr=a.runtime.clone() }
+        }
+        if lr!="" && lr==rr {
+            out.push(MedFinding{kind:"conflict",item:left.clone(),target:right.clone(),evidence:[]})
+        }
+    }
+    // M2 counts actual project activity days, not time spent away from the
+    // project. Dormancy merely reports elapsed time without enough activity.
+    for a in s.items {
+        let threshold=med_idle_threshold(a.kind)
+        if a.state!="active" || a.version<=0 || threshold==0 || a.activated_day<0 ||
+           a.activated_day>day || a.last_used< -1 || a.last_used>day || a.active_days<0 { continue }
+        let base=if a.last_used>a.activated_day { a.last_used } else { a.activated_day }
+        let elapsed=day-base
+        if a.active_days>elapsed { continue }
+        if a.active_days>=threshold {
+            out.push(MedFinding{kind:"stale",item:a.id.clone(),target:"",evidence:[]})
+        } else if elapsed>=threshold {
+            out.push(MedFinding{kind:"dormant",item:a.id.clone(),target:"",evidence:[]})
+        }
+    }
+    for proof in s.unlinked {
+        if proof.id=="" { continue }
+        out.push(MedFinding{kind:"unlinked",item:proof.id.clone(),target:"",evidence:[proof.id.clone()]})
+    }
+    let ranks: Vec<MedAuditRank>=[]
+    for i in 0..out.len() {
+        ranks.push(MedAuditRank{order:med_audit_order(out[i].kind),item:out[i].item.clone(),target:out[i].target.clone(),index:i})
+    }
+    ranks.sort()
+    let result: Vec<MedFinding>=[]
+    let seen=false
+    let previous_order=0u64
+    let previous_item=""
+    let previous_target=""
+    for rank in ranks {
+        if seen && previous_order==rank.order && previous_item==rank.item && previous_target==rank.target { continue }
+        result.push(out[rank.index].clone())
+        previous_order=rank.order
+        previous_item=rank.item.clone()
+        previous_target=rank.target.clone()
+        seen=true
+    }
+    move result
+}
