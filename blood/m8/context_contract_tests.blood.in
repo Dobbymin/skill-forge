@@ -1,0 +1,85 @@
+namespace skillforge_context_preview
+
+priv fn fixture_project() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn fixture_one() -> str {
+    "{\"schema\":1,\"status\":\"ok\",\"project\":\"22222222-2222-4222-8222-222222222222\",\"phase\":\"review\",\"items\":[{\"id\":\"m17\",\"version\":3,\"kind\":\"failure\",\"text\":\"생성 파일이 바뀌었는지 확인\",\"source\":\"wiki:doc-17\"}],\"tokens\":42}"
+}
+priv fn fixture_empty(phase: str, tokens: str) -> str {
+    "{\"schema\":1,\"status\":\"ok\",\"project\":\"22222222-2222-4222-8222-222222222222\",\"phase\":\"$phase\",\"items\":[],\"tokens\":$tokens}"
+}
+priv fn fixture_ok(input: str, phase: str, output: str) -> bool {
+    let result=context_preview(input,fixture_project(),phase)
+    result.output==output && result.diagnostic==""
+}
+priv fn fixture_bad(input: str, phase: str) -> bool {
+    let result=context_preview(input,fixture_project(),phase)
+    result.output=="" && result.diagnostic=="inactive"
+}
+
+test "context fixture canonical item and repeated format" {
+    let expected=fixture_one()
+    assert fixture_ok(expected,"review",expected)
+    assert fixture_ok(expected,"review",expected)
+    let spaced=std.text.replace(expected,",\"status\"",", \"status\"")
+    assert fixture_ok(spaced,"review",expected)
+}
+
+test "context fixture each of six phases and empty" {
+    for phase in ["prd","issues","scaffold","implement","review","deploy"] {
+        let expected=fixture_empty(phase,"0")
+        assert fixture_ok(expected,phase,expected)
+    }
+}
+
+test "context fixture supplied token boundaries" {
+    let cap=fixture_empty("review","5000")
+    assert fixture_ok(cap,"review",cap)
+    assert fixture_bad(fixture_empty("review","5001"),"review")
+    assert fixture_bad(fixture_empty("review","-1"),"review")
+    assert fixture_bad(fixture_empty("review","1.5"),"review")
+    assert fixture_bad(fixture_empty("review","\"42\""),"review")
+}
+
+test "context fixture version and status" {
+    let wire=fixture_one()
+    assert fixture_bad(std.text.replace(wire,"\"schema\":1","\"schema\":2"),"review")
+    assert fixture_bad(std.text.replace(wire,"\"schema\":1","\"schema\":\"1\""),"review")
+    assert fixture_bad(std.text.replace(wire,"\"status\":\"ok\"","\"status\":\"pending\""),"review")
+}
+
+test "context fixture known phase and exact expected label" {
+    let wire=fixture_one()
+    assert fixture_bad(wire,"implement")
+    assert fixture_bad(wire,"unknown")
+    assert fixture_bad(fixture_empty("unknown","0"),"review")
+    let other=context_preview(wire,"11111111-1111-4111-8111-111111111111","review")
+    assert other.output=="" && other.diagnostic=="inactive"
+}
+
+test "context fixture required object fields" {
+    let wire=fixture_one()
+    assert fixture_bad(std.text.replace(wire,"\"schema\":1,",""),"review")
+    assert fixture_bad(std.text.replace(wire,",\"tokens\":42",""),"review")
+    assert fixture_bad(std.text.replace(wire,"\"status\":\"ok\",",""),"review")
+    let wrong=std.text.replace(fixture_empty("review","0"),"\"items\":[]","\"items\":{}")
+    assert fixture_bad(wrong,"review")
+}
+
+test "context fixture item properties and types" {
+    let wire=fixture_one()
+    assert fixture_bad(std.text.replace(wire,"\"version\":3,",""),"review")
+    assert fixture_bad(std.text.replace(wire,"\"version\":3","\"version\":0"),"review")
+    assert fixture_bad(std.text.replace(wire,"\"version\":3","\"version\":-1"),"review")
+    assert fixture_bad(std.text.replace(wire,"\"version\":3","\"version\":\"3\""),"review")
+    assert fixture_bad(std.text.replace(wire,"\"id\":\"m17\"","\"id\":17"),"review")
+    assert fixture_bad(std.text.replace(wire,"\"source\":\"wiki:doc-17\"","\"source\":false"),"review")
+}
+
+test "context fixture allowed item kinds and unknown kind" {
+    let wire=fixture_one()
+    for kind in ["principle","preference","correction","failure","decision","procedure","skill"] {
+        let expected=std.text.replace(wire,"\"kind\":\"failure\"","\"kind\":\"$kind\"")
+        assert fixture_ok(expected,"review",expected)
+    }
+    assert fixture_bad(std.text.replace(wire,"\"kind\":\"failure\"","\"kind\":\"unknown\""),"review")
+}
