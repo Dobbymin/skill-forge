@@ -42,7 +42,7 @@ pub fn memory_activate(mut db: bsqlite.Database, project: str, runtime: str, ite
         let current = m2_int(rows,0,5)?
         let state = m2_text(rows,0,0)?
         if state == "active" && current == number { return false }
-        if state != "candidate" || number <= 0 || number < current || day < 0 { fail bsqlite.Error.Usage }
+        if state != "candidate" || number <= 0 || (current != 0 && number != current) || day < 0 { fail bsqlite.Error.Usage }
         let result = memory_evaluate(mut connection,project,runtime,item,number)?
         if !(result is .Eligible) { return false }
         lifecycle_change(mut connection,item,"candidate","active",number,day,"eligible")?
@@ -83,7 +83,8 @@ pub fn memory_mark_use(mut db: bsqlite.Database, project: str, runtime: str, ite
 pub fn memory_archive_idle(mut db: bsqlite.Database, project: str, runtime: str, item: str, day: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate() { mut connection =>
         let rows = lifecycle_item(mut connection,project,runtime,item)?
-        if m2_text(rows,0,0)? != "active" || day < 0 { return false }
+        if day < 0 { fail bsqlite.Error.Usage }
+        if m2_text(rows,0,0)? != "active" { return false }
         let kind = m2_text(rows,0,1)?
         let threshold = if kind == "failure" { 180i64 } else if kind == "correction" || kind == "procedure" { 90i64 } else { return false }
         let version = m2_int(rows,0,5)?
@@ -161,6 +162,8 @@ pub fn memory_conflict(mut db: bsqlite.Database, project: str, runtime: str, con
         let rs = m2_text(r,0,0)?
         if (ls != "active" && ls != "conflicted") || (rs != "active" && rs != "conflicted") { fail bsqlite.Error.Usage }
         let pair: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(left),bsqlite.OwnedVal.text(right)]
+        let dates = connection.query_params("SELECT coalesce(max(day),-1) FROM state_history WHERE item_id=? OR item_id=?",pair.view_of())?
+        if day < m2_int(dates,0,0)? { fail bsqlite.Error.Usage }
         if !connection.query_params("SELECT c.id FROM memory_conflict c LEFT JOIN conflict_resolution r ON r.conflict_id=c.id WHERE c.left_id=? AND c.right_id=? AND r.conflict_id IS NULL",pair.view_of())?.is_empty() { return false }
         let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(conflict),bsqlite.OwnedVal.text(left),bsqlite.OwnedVal.text(right),bsqlite.OwnedVal.Int(day)]
         let _ = connection.exec_params("INSERT INTO memory_conflict VALUES(?,?,?,?)",params.view_of())?

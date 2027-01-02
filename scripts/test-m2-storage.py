@@ -213,6 +213,7 @@ def check_lifecycle(path, run):
     assert state("pref-persistent")[0] == state("pref-two")[0] == "conflicted"
     assert not {"pref-persistent","pref-two"} & visible()
     prepare_version("pref-persistent",2,"a5")
+    prepare_version("pref-persistent",3,"a8")
     run("restore",A,"codex","pref-persistent","2","13","yes",okay=False)
     run("resolve",A,"codex","same-scope","pref-persistent","2","13","no",okay=False)
     assert run("resolve",A,"codex","same-scope","pref-persistent","2","13","yes") == "changed"
@@ -221,10 +222,39 @@ def check_lifecycle(path, run):
     assert state("pref-two")[0] == "superseded"
     assert not {"pref-persistent","pref-two"} & visible()
     run("activate",A,"codex","pref-persistent","1","14",okay=False)
+    run("activate",A,"codex","pref-persistent","3","14",okay=False)
+    assert state("pref-persistent")[:2] == ("candidate",2)
+    assert "pref-persistent" not in visible()
     assert run("activate",A,"codex","pref-persistent","2","14") == "changed"
+    # Later writes to an activated historical version may not change the
+    # exact current version's eligibility or its persisted visible state.
+    for _ in range(2):
+        run("record-fact",A,"codex","pref-persistent","1","a5","persistent",okay=False)
+    assert run("record-fact",A,"codex","pref-persistent","1","a","persistent") == "existing"
+    assert run("activation",A,"codex","pref-persistent","2") == "eligible"
+    assert "pref-persistent" in visible()
+    assert db_read("SELECT evidence_id FROM support WHERE item_id='pref-persistent' AND number=1") == [("a",)]
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        for sql in (
+            "UPDATE item SET current_version=1 WHERE id='pref-persistent'",
+            "UPDATE item SET current_version=NULL WHERE id='pref-persistent'",
+            "INSERT INTO support VALUES('pref-persistent',1,'a8','for')",
+        ):
+            try:
+                db.execute(sql)
+                db.commit()
+            except sqlite3.IntegrityError:
+                db.rollback()
+            else:
+                raise AssertionError("historical pointer or support changed")
+
     prepare_version("pref-two",2,"a5")
+    prepare_version("pref-two",3,"a8")
     assert run("restore",A,"codex","pref-two","2","14","yes") == "changed"
     assert "pref-two" not in visible()
+    run("activate",A,"codex","pref-two","3","15",okay=False)
+    assert state("pref-two")[:2] == ("candidate",2)
     assert run("activate",A,"codex","pref-two","2","15") == "changed"
     run("supersede",A,"codex","pref-two","16","no",okay=False)
     assert run("supersede",A,"codex","pref-two","16","yes") == "changed"
