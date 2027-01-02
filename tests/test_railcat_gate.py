@@ -163,5 +163,45 @@ class VerifyLock(unittest.TestCase):
             self.assertEqual(verify(b, "gate", head).returncode, 0)
 
 
+    def test_corrupt_index_never_passes_verification(self):
+        with tempfile.TemporaryDirectory(prefix="sf-verify-index-") as tmp:
+            cwd = Path(tmp)
+            env = {"HOME": tmp, "PATH": os.environ["PATH"],
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=cwd, env=env,
+                                      check=True, capture_output=True, timeout=10).stdout.decode().strip()
+
+            def verify(*args):
+                return subprocess.run(["bash", VERIFY, *args], cwd=cwd,
+                                      env=dict(env, RAILCAT_VERIFY_RUN_ID="index-run-1234567890"),
+                                      capture_output=True, timeout=10)
+
+            git("init", "-q")
+            (cwd / "tracked").write_text("original")
+            git("add", "tracked")
+            git("-c", "user.name=Fixture", "-c", "user.email=x@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+            head = git("rev-parse", "HEAD")
+            index = cwd / ".git/index"
+            saved = index.read_bytes()
+            index.write_bytes(b"corrupt index")
+            (cwd / "tracked").write_text("changed")
+            self.assertNotEqual(verify("begin").returncode, 0)
+            self.assertNotEqual(verify("skip", "fixture").returncode, 0)
+            self.assertNotEqual(verify("gate", head).returncode, 0)
+            index.write_bytes(saved)
+            (cwd / "tracked").write_text("original")
+            self.assertEqual(verify("begin").returncode, 0)
+            index.write_bytes(b"corrupt index")
+            (cwd / "tracked").write_text("changed")
+            self.assertNotEqual(verify("end", "통과").returncode, 0)
+            self.assertNotEqual(verify("gate", head).returncode, 0)
+            index.write_bytes(saved)
+            (cwd / "tracked").write_text("original")
+            self.assertNotEqual(verify("gate", head).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

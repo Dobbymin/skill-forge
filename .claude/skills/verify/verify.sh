@@ -18,7 +18,11 @@ mkdir -p "$state/results"
 die() { echo "verify: $1" >&2; exit "${2:-1}"; }
 now() { date +%s; }
 born() { ps -o lstart= -p "$1" 2>/dev/null || true; }
-clean() { [ -z "$(git -C "$top" status --porcelain --untracked-files=all)" ]; }
+clean() {
+  local status
+  status=$(git -C "$top" status --porcelain --untracked-files=all) || return 1
+  [ -z "$status" ]
+}
 run_id=${RAILCAT_VERIFY_RUN_ID:-}
 need_id() { [[ "$run_id" =~ ^[A-Za-z0-9-]{16,128}$ ]] || die "set a unique RAILCAT_VERIFY_RUN_ID for this verification"; }
 mine() { [ "$(cat "$lock/owner" 2>/dev/null)" = "$top" ] && [ "$(cat "$lock/run-id" 2>/dev/null)" = "$run_id" ]; }
@@ -112,6 +116,8 @@ case ${1:-} in
     printf '해당 없음\n%s\n' "$2" > "$state/results/$(git rev-parse HEAD)" ;;
   gate)
     [ -n "${2:-}" ] || die "usage: gate <commit>"
+    clean || die "cannot verify a clean checkout"
+    [ "$(git rev-parse HEAD)" = "$2" ] || die "checkout HEAD differs from the requested commit"
     result=$(head -n 1 "$state/results/$2" 2>/dev/null || true)
     case $result in 통과|"해당 없음") echo "verify: $2 $result";; *) die "$2 ${result:-미실행}";; esac ;;
   *) sed -n '2,11s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
