@@ -85,12 +85,13 @@ pub fn provider_route_plan(ctx: RouteContext, supplied: Vec<RouteCandidate>) -> 
         }
         let .Some(c)=found else { continue }
         if !route_scope_supplied(c) { continue }
-        // A recorded authentication failure on an eligible in-scope route
-        // remains a user-action wait, never a fallback grant.
-        if c.state=="auth_failed" { return route_wait("auth_failed") }
-        if c.state!="ready" || !c.budget_ready { continue }
         if c.price!="free" && !(c.price=="paid" && ctx.paid_requested && c.paid_approved) { continue }
         if ctx.purpose=="cross_review" && !route_distinct_labels(ctx,c) { continue }
+        // Only statically eligible candidate labels participate in planning.
+        // Their authentication uncertainty still holds regardless of budget;
+        // an unresolved attempt in ctx.phase always holds above.
+        if c.state=="auth_failed" { return route_wait("auth_failed") }
+        if c.state!="ready" || !c.budget_ready { continue }
         // A single supplied busy fact covers both shared bridge labels.
         if (wanted=="dastra" || wanted=="usagi_dot") && ctx.bridge_busy {
             blocked_bridge=true

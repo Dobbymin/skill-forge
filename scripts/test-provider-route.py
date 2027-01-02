@@ -23,9 +23,10 @@ NAMES = (
     "provider route fixed payload and scope labels",
     "provider route conflicting candidate and stable repeated plan",
     "provider route lower priority ambiguity precedes selection",
+    "provider route static eligibility precedes candidate hold",
 )
-LISTED = "ok listed=11 picked=11 executed=0 passed=0 failed=0 skipped=0 refused=0"
-PASSED = "ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0"
+LISTED = "ok listed=12 picked=12 executed=0 passed=0 failed=0 skipped=0 refused=0"
+PASSED = "ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0"
 
 
 def invoke(args, cwd, env, timeout):
@@ -65,11 +66,11 @@ def check():
         command = [blood, "--db", str(store), "test", "--frozen", "--offline"]
         listed = invoke(command + ["--list"], package, env, 120)
         assert all(test in listed for test in NAMES), "missing authored provider route test"
-        assert listed.splitlines().count(LISTED) == 1, "expected eleven authored selections"
+        assert listed.splitlines().count(LISTED) == 1, "expected twelve authored selections"
         output = invoke(command + ["--engine", "vm"], package, env, 180)
-        assert output.splitlines().count(PASSED) == 1, "expected eleven measured tests"
+        assert output.splitlines().count(PASSED) == 1, "expected twelve measured tests"
     assert not Path(name).exists(), "private temporary package cleanup failed"
-    print("Provider route plan: 11 focused synthetic tests; private package cleaned")
+    print("Provider route plan: 12 focused synthetic tests; private package cleaned")
 
 
 if __name__ == "__main__":

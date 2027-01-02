@@ -165,3 +165,42 @@ test "provider route lower priority ambiguity precedes selection" {
     // Labels outside the requested runtime do not participate in selection.
     assert matches(provider_route_plan(context("codex"),[primary,candidate("claude"),candidate("claude")]),"planned","openai","eligible_label")
 }
+test "provider route static eligibility precedes candidate hold" {
+    let ctx=context("codex")
+    let failed=candidate("openai")
+    let lower=candidate("openai_sub")
+    failed.state="auth_failed"
+    failed.price="unknown"
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.price="paid"
+    failed.paid_approved=true
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    ctx.paid_requested=true
+    failed.paid_approved=false
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.paid_approved=true
+    failed.budget_ready=false
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"wait","","auth_failed")
+    failed.price="free"
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"wait","","auth_failed")
+    ctx.purpose="cross_review"
+    ctx.prior_vendor="fixture-vendor-a"
+    ctx.prior_model="fixture-model-a"
+    ctx.prior_chat="fixture-chat-a"
+    failed.vendor=ctx.prior_vendor.clone()
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.vendor="fixture-vendor-b"
+    failed.model=ctx.prior_model.clone()
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.model="fixture-model-b"
+    failed.chat=ctx.prior_chat.clone()
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.chat=""
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"planned","openai_sub","eligible_label")
+    failed.chat="fixture-chat-b"
+    assert matches(provider_route_plan(ctx.clone(),[failed.clone(),lower.clone()]),"wait","","auth_failed")
+    // Attempt-level failure always holds, independent of candidate labels.
+    failed.price="unknown"
+    ctx.phase="auth_failed"
+    assert matches(provider_route_plan(ctx,[failed,lower]),"wait","","auth_failed")
+}
