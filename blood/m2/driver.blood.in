@@ -32,6 +32,15 @@ priv fn memory_fixture_run(args: Vec<str>, schema: str) -> str needs { std.sys.F
         ] {
             if !((try db.exec(sql)) is .Err(.Constraint)) { fail bsqlite.Error.Usage }
         }
+        for sql in [
+            "INSERT OR REPLACE INTO support(rowid,item_id,number,evidence_id,polarity) SELECT rowid,'s',1,'a','for' FROM support WHERE item_id='a'",
+            "UPDATE OR REPLACE support SET rowid=(SELECT rowid FROM support WHERE item_id='a') WHERE item_id='s'"
+        ] {
+            if (try db.exec(sql)) is .Ok { fail bsqlite.Error.Usage }
+        }
+        for table in ["project","session","event","evidence","item","version","support"] {
+            if (try db.query("SELECT rowid FROM $table")) is .Ok { fail bsqlite.Error.Usage }
+        }
         return ""
     }
     if args[0] == "register" && args.len() == 3 {

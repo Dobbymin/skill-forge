@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
-A, B, C = (f"00000000-0000-4000-8000-{n:012x}" for n in range(1, 4))
+A, B, C, D = (f"00000000-0000-4000-8000-{n:012x}" for n in range(1, 5))
 DIGEST = hashlib.sha256(b"fixture body").hexdigest()
 
 
@@ -107,10 +107,30 @@ def check(root):
         rejected("UPDATE evidence SET project_id=?,session_id='sb',event_id='eb' WHERE id='a'", (B,))
         rejected("UPDATE event SET project_id=? WHERE id='ea'", (B,))
         rejected("UPDATE project SET common_dir='/fixture/new' WHERE id=?", (A,))
+        db.execute("PRAGMA recursive_triggers=OFF")
         assert db.execute("PRAGMA recursive_triggers").fetchone() == (0,)
         rejected("INSERT OR REPLACE INTO project SELECT id,'/fixture/replaced',railcat_id,registered_at FROM project WHERE id=?", (A,))
         rejected("INSERT OR REPLACE INTO event SELECT id,project_id,'changed',incident_key FROM event WHERE id='ea'")
         rejected("DELETE FROM support WHERE item_id='a'")
+        for sql in [
+            "INSERT OR REPLACE INTO support(rowid,item_id,number,evidence_id,polarity) SELECT rowid,'s',1,'a','for' FROM support WHERE item_id='a'",
+            "UPDATE OR REPLACE support SET rowid=(SELECT rowid FROM support WHERE item_id='a') WHERE item_id='s'",
+        ]:
+            try:
+                db.execute(sql)
+            except sqlite3.OperationalError as error:
+                assert "rowid" in str(error), error
+            else:
+                db.rollback()
+                raise AssertionError("implicit rowid operation accepted")
+        for table in ("project", "session", "event", "evidence", "item", "version", "support"):
+            try:
+                db.execute(f"SELECT rowid FROM {table}")
+            except sqlite3.OperationalError as error:
+                assert "rowid" in str(error), error
+            else:
+                raise AssertionError("implicit rowid present")
+
         rejected("INSERT OR REPLACE INTO session SELECT id,project_id,runtime,source_id,'00000000000000000001',result FROM session WHERE id='sa'")
         rejected("INSERT OR REPLACE INTO session SELECT 'sa-replaced',project_id,runtime,source_id,'00000000000000000001',result FROM session WHERE id='sa'")
         rejected("INSERT OR REPLACE INTO version SELECT item_id,number,'changed.md',digest,reason,model,verdict,actor,created_at FROM version WHERE item_id='a'")
@@ -122,7 +142,22 @@ def check(root):
         rejected("UPDATE item SET current_version=2 WHERE id='a'")
         rejected("UPDATE item SET state='active' WHERE id='p'")
         rejected("INSERT INTO version VALUES('a',2,'../escape',?,'reason','fixture','pass','user',1)", (DIGEST,))
+        # Unreferenced identities cannot be deleted and reinserted either.
+        db.execute("INSERT INTO project VALUES(?,?,NULL,1)", (C, "/fixture/c"))
+        db.commit()
+        rejected("DELETE FROM project WHERE id=?", (C,))
+        db.execute("INSERT INTO session VALUES('sd',?,'codex','fresh','00000000000000000005','done')", (C,))
+        db.execute("INSERT INTO event VALUES('ec',?,'task','incident')", (C,))
+        db.execute("INSERT INTO item(id,project_id,runtime,kind) VALUES('orphan',?,'shared','principle')", (C,))
+        db.commit()
+        rejected("DELETE FROM session WHERE id='sd'")
+        rejected("DELETE FROM event WHERE id='ec'")
+        rejected("DELETE FROM item WHERE id='orphan'")
+        db.execute("INSERT INTO evidence VALUES('d',?,'sd','ec','unreferenced',1)", (C,))
+        db.commit()
+        rejected("DELETE FROM evidence WHERE id='d'")
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
     # Separate processes: no mixed SQLite/bsqlite handles for the same inode.
     run("replace-probe")
     run("init", okay=False)
@@ -133,7 +168,7 @@ def check(root):
     assert run("evidence", A, "codex") == "a\n"
     assert run("evidence", A, "claude_code") == "c\n"
     assert run("evidence", B, "codex") == "b\n"
-    run("visible", C, "codex", "yes", okay=False)
+    run("visible", D, "codex", "yes", okay=False)
     run("evidence", A, "unknown", okay=False)
     run("advance", A, "codex", "same", "18446744073709551615")
     run("advance", A, "codex", "same", "18446744073709551615")
@@ -145,7 +180,7 @@ def check(root):
         assert db.execute("SELECT polarity FROM support WHERE item_id='a'").fetchall() == [("for",)]
         assert db.execute("SELECT id,offset FROM session ORDER BY id").fetchall() == [
             ("sa", "18446744073709551615"), ("sb", "00000000000000000005"),
-            ("sc", "00000000000000000005"),
+            ("sc", "00000000000000000005"), ("sd", "00000000000000000005"),
         ]
         for mode in ("IMMEDIATE", "EXCLUSIVE"):
             db.execute("BEGIN " + mode)
