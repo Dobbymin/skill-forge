@@ -25,7 +25,7 @@ def gate(pr, head, branch, number, allow_merged_cleanup=False):
         raise ValueError("missing review evidence")
     entries = []
     for line in body.splitlines():
-        if not line.startswith("<!-- sf-review"):
+        if "<!-- sf-review" not in line:
             continue
         found = RECORD.fullmatch(line)
         if not found:

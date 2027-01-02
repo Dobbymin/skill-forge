@@ -28,6 +28,8 @@ class ReviewGate(unittest.TestCase):
             ([gpt, gemini.replace(HEAD, "b" * 40), own], 1),
             ([gpt, gemini.replace("PASS", "BLOCK"), own], 1),
             ([gpt, gemini, own, own], 1),
+            ([gpt, gemini, own, "  " + gemini.replace("PASS", "BLOCK")], 1),
+            ([gpt, gemini, own, "- " + gemini.replace("PASS", "BLOCK")], 1),
         ]:
             result = subprocess.run(
                 [sys.executable, "-B", GATE, HEAD, "fix/99-fixture", "99"], input=json.dumps({
@@ -132,9 +134,9 @@ class VerifyLock(unittest.TestCase):
             def git(*args):
                 return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
                                       capture_output=True, timeout=10).stdout.decode().strip()
-            def verify(run_id, *args):
+            def verify(run_id, *args, lease="1200"):
                 return subprocess.run(["bash", VERIFY, *args], cwd=cwd,
-                                      env=dict(env, RAILCAT_VERIFY_RUN_ID=run_id),
+                                      env=dict(env, RAILCAT_VERIFY_RUN_ID=run_id, RAILCAT_VERIFY_LEASE=lease),
                                       capture_output=True, timeout=10)
             git("init", "-q")
             git("-c", "user.name=Fixture", "-c", "user.email=x@example.invalid",
@@ -143,10 +145,17 @@ class VerifyLock(unittest.TestCase):
             b = "run-b-1234567890123456"
             self.assertEqual(verify(a, "begin").returncode, 0)
             self.assertEqual(verify(b, "begin").returncode, 75)
+            self.assertNotEqual(verify(b, "begin", lease="0").returncode, 0)
+            # Simulate elapsed time in this test-only lock. A new caller's shorter
+            # lease must not expire the current owner's still-valid lease.
+            import time
+            (cwd / ".git/railcat-verify/lock/renewed").write_text(str(int(time.time()) - 5))
+            self.assertEqual(verify(b, "begin", lease="1").returncode, 75)
             git("-c", "user.name=Fixture", "-c", "user.email=x@example.invalid",
                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "b")
             head = git("rev-parse", "HEAD")
             self.assertNotEqual(verify(a, "end", "통과").returncode, 0)
+            self.assertNotEqual(verify(a, "begin").returncode, 0)
             self.assertEqual(verify(b, "begin").returncode, 0)
             self.assertNotEqual(verify(a, "end", "통과").returncode, 0)
             self.assertNotEqual(verify(b, "gate", head).returncode, 0)

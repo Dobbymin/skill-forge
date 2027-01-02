@@ -55,17 +55,26 @@ need_mine() { need_id; mine || die "this checkout does not hold the lock (never 
 case ${1:-} in
   begin)
     need_id
+    [[ "$lease" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$lease" -le 86400 ] || die "invalid verification lease"
     clean || die "uncommitted or untracked files: commit, ignore or remove them first, or the app that runs is not the commit that gets merged"
     mutex
+    mkdir -p "$state/used-run-ids"
+    [ ! -e "$state/used-run-ids/$run_id" ] || die "verification run ID already used"
     if [ -d "$lock" ]; then
-      left=$(( $(cat "$lock/renewed") + lease - $(now) ))
+      old_lease=$(cat "$lock/lease") || die "verification lease metadata missing"
+      renewed=$(cat "$lock/renewed") || die "verification renewal metadata missing"
+      [[ "$old_lease" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$old_lease" -le 86400 ] && [[ "$renewed" =~ ^[0-9]{1,12}$ ]] || die "invalid verification lock metadata"
+      left=$(( renewed + old_lease - $(now) ))
       if [ "$left" -gt 0 ]; then die "busy: $(cat "$lock/owner"), lease ends in ${left}s unless renewed" 75; fi
       stop_all
       rm -rf "$lock"
     fi
-    mkdir "$lock"
-    now > "$lock/renewed"; git rev-parse HEAD > "$lock/commit"; printf '%s\n' "$top" > "$lock/owner"
-    printf '%s\n' "$run_id" > "$lock/run-id"
+    mkdir "$state/used-run-ids/$run_id"
+    pending_lock=$(mktemp -d "$state/lock-new.XXXXXXXX")
+    now > "$pending_lock/renewed"; git rev-parse HEAD > "$pending_lock/commit"; printf '%s\n' "$top" > "$pending_lock/owner"
+    printf '%s\n' "$run_id" > "$pending_lock/run-id"
+    printf '%s\n' "$lease" > "$pending_lock/lease"
+    mv "$pending_lock" "$lock"
     echo "verify: started on $(cat "$lock/commit")" ;;
   start)
     [ $# -eq 3 ] || die "usage: start <name> <command>"
